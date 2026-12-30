@@ -76,11 +76,32 @@ export function checkGuideSamples({ repoRoot = root } = {}) {
   }
 }
 
+export function checkConfigFieldsDocumented({ repoRoot = root } = {}) {
+  const configSrc = readFileSync(join(repoRoot, 'core/sim/config.blood'), 'utf8')
+  const structMatch = configSrc.match(/pub\s+struct\s+Config\s*\{([\s\S]*?)\}/)
+  if (!structMatch) {
+    throw new Error('could not locate pub struct Config in core/sim/config.blood')
+  }
+  const fields = [...structMatch[1].matchAll(/^\s*([a-z][a-z0-9_]*)\s*:/gm)].map((m) => m[1])
+  if (fields.length !== 23) {
+    throw new Error(`expected 23 Config fields in core/sim/config.blood, found ${fields.length}`)
+  }
+
+  const guidePath = join(repoRoot, 'docs/guide/faults-and-profiles.md')
+  const guideText = readFileSync(guidePath, 'utf8')
+  const missing = fields.filter((f) => !guideText.includes(`\`${f}\``))
+  if (missing.length > 0) {
+    throw new Error(`docs/guide/faults-and-profiles.md is missing Config field(s): ${missing.join(', ')}`)
+  }
+  return fields
+}
+
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
 if (isMain) {
   try {
     const samples = checkGuideSamples()
-    console.log(`ok: ${samples.length} guide Blood sample(s) compiled cleanly with blood check`)
+    const fields = checkConfigFieldsDocumented()
+    console.log(`ok: ${samples.length} guide Blood sample(s) compiled cleanly; all ${fields.length} Config fields documented`)
   } catch (err) {
     console.error(`FAIL: ${err.message}`)
     process.exit(1)
