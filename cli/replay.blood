@@ -1,0 +1,403 @@
+namespace bloodline_cli
+
+/// Optional record range for `bloodline replay --print [FROM:COUNT]`.
+@derive(Copy, Eq, Show)
+pub struct PrintRange {
+    from: u64,
+    count: Option<u64>,
+}
+
+/// Parsed options for `bloodline replay` (RFC-0013).
+@derive(Eq, Show)
+pub struct ReplayOptions {
+    cfg: bloodline.Config,
+    seed: u64,
+    log_path: Option<str>,
+    print_range: Option<PrintRange>,
+    json: bool,
+}
+
+/// Failure metadata extracted for text and JSON reporting.
+@derive(Copy, Eq, Show)
+pub struct FailureReport {
+    seed: u64,
+    violation: bloodline.Violation,
+    event_index: u64,
+    time_us: u64,
+    trace_hash: u64,
+}
+
+/// Return the canonical RFC-0007 name of `k`.
+pub fn violation_kind_name(k: bloodline.ViolationKind) -> str {
+    match k {
+        .TwoLeaders => "TwoLeaders",
+        .LogMismatch => "LogMismatch",
+        .CommitDivergence => "CommitDivergence",
+        .CommittedEntryLost => "CommittedEntryLost",
+        .StaleRead => "StaleRead",
+        .OrderViolation => "OrderViolation",
+        .IndexReused => "IndexReused",
+        .MalformedObservation => "MalformedObservation",
+    }
+}
+
+priv fn replay_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = Vec.new<u8>()
+    let i = start
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+priv fn replay_find_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == target {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None<u64>
+}
+
+priv fn replay_split_eq(tok: str) -> (str, Option<str>) {
+    match replay_find_byte(tok, 61u8) {
+        .Some(pos) => (
+            replay_slice_str(tok, 0u64, pos),
+            Option.Some(replay_slice_str(tok, pos + 1u64, tok.len())),
+        ),
+        .None => (tok.clone(), Option.None<str>),
+    }
+}
+
+priv fn replay_take_val(flag: str, move inline_val: Option<str>, args: [str], idx: u64) -> (str, u64) fails { CliError } {
+    match move inline_val {
+        .Some(v) => (move v, idx + 1u64),
+        .None => {
+            if idx + 1u64 >= args.len() {
+                fail CliError.InvalidArgs {
+                    message: "option '${flag}' requires a value",
+                }
+            }
+            (args[idx + 1u64].clone(), idx + 2u64)
+        },
+    }
+}
+
+/// Parse a `FROM:COUNT` range string for `--print`.
+pub fn parse_print_range(raw: str) -> PrintRange fails { CliError } {
+    let .Some(colon) = replay_find_byte(raw, 58u8) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --print range '${raw}' (expected FROM:COUNT)",
+        }
+    }
+    let from_s = replay_slice_str(raw, 0u64, colon)
+    let count_s = replay_slice_str(raw, colon + 1u64, raw.len())
+    let .Some(from) = parse_u64_strict(from_s) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --print range '${raw}' (FROM must be an unsigned integer)",
+        }
+    }
+    let .Some(count) = parse_u64_strict(count_s) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --print range '${raw}' (COUNT must be an unsigned integer)",
+        }
+    }
+    PrintRange { from, count: Option.Some(count) }
+}
+
+/// Parse `bloodline replay` arguments (excluding the leading `"replay"`).
+pub fn parse_replay_args(args: [str]) -> ReplayOptions fails { CliError } {
+    let cb = ConfigBuilder.new()
+    let seed = Option.None<u64>
+    let log_path = Option.None<str>
+    let print_range = Option.None<PrintRange>
+    let json = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        match ConfigBuilder.try_consume(mut cb, args, i)? {
+            .Some(next) => {
+                i = next
+                continue
+            },
+            .None => {},
+        }
+        let tok = args[i].clone()
+        let (flag, inline_val) = replay_split_eq(tok)
+        if flag == "--seed" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            let .Some(s) = parse_u64_strict(val) else {
+                fail CliError.InvalidArgs {
+                    message: "invalid --seed value '${val}' (expected unsigned 64-bit integer)",
+                }
+            }
+            seed = Option.Some(s)
+            i = next
+            continue
+        }
+        if flag == "--log" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            if val.len() == 0u64 {
+                fail CliError.InvalidArgs {
+                    message: "option '--log' requires a non-empty file path",
+                }
+            }
+            log_path = Option.Some(move val)
+            i = next
+            continue
+        }
+        if flag == "--print" {
+            match move inline_val {
+                .Some(val) => {
+                    print_range = Option.Some(parse_print_range(val)?)
+                    i += 1u64
+                },
+                .None => {
+                    if i + 1u64 < args.len() {
+                        let next_tok = args[i + 1u64].clone()
+                        if next_tok.len() > 0u64 && next_tok.byte(0u64) != 45u8 {
+                            print_range = Option.Some(parse_print_range(next_tok)?)
+                            i += 2u64
+                            continue
+                        }
+                    }
+                    print_range = Option.Some(PrintRange {
+                        from: 0u64,
+                        count: Option.None<u64>,
+                    })
+                    i += 1u64
+                },
+            }
+            continue
+        }
+        if flag == "--json" {
+            if inline_val.is_some() {
+                fail CliError.InvalidArgs {
+                    message: "flag '--json' does not take a value",
+                }
+            }
+            json = true
+            i += 1u64
+            continue
+        }
+        if flag == "--plan" {
+            fail CliError.InvalidArgs {
+                message: "option '--plan' is not implemented yet",
+            }
+        }
+        fail CliError.InvalidArgs {
+            message: "unknown option '${flag}' for replay",
+        }
+    }
+
+    if json && print_range.is_some() {
+        fail CliError.InvalidArgs {
+            message: "--print cannot be combined with --json",
+        }
+    }
+    let .Some(s) = seed else {
+        fail CliError.InvalidArgs {
+            message: "replay requires --seed U64",
+        }
+    }
+    let cfg = ConfigBuilder.build(cb)?
+    ReplayOptions {
+        cfg,
+        seed: s,
+        log_path,
+        print_range,
+        json,
+    }
+}
+
+priv fn format_time_ms_sec(time_us: u64) -> str {
+    let secs = time_us / 1_000_000u64
+    let ms = (time_us % 1_000_000u64) / 1_000u64
+    let d0 = (ms / 100u64) % 10u64
+    let d1 = (ms / 10u64) % 10u64
+    let d2 = ms % 10u64
+    "${secs}.${d0}${d1}${d2}s"
+}
+
+/// Extract the triggering event index and timestamp for a violation from the decoded event log.
+priv fn violation_location(records: [bloodline.LogRecord]) -> (u64, u64) {
+    let i: u64 = 0u64
+    while i < records.len() {
+        if records[i].kind == bloodline.RecordKind.Violation {
+            let trig = if i > 0u64 { i - 1u64 } else { 0u64 }
+            return (trig, records[i].time_us)
+        }
+        i += 1u64
+    }
+    (0u64, 0u64)
+}
+
+/// Format a `bloodline.run/1` JSON document for a single replay run (RFC-0013).
+pub fn format_replay_json(
+    cfg: bloodline.Config,
+    seed: u64,
+    steps: u64,
+    elapsed_ms: u64,
+    failure: Option<FailureReport>,
+) -> str {
+    let cfg_b64 = bloodline.Config.encode_base64url(cfg)
+    let failures_json = match failure {
+        .None => "[]",
+        .Some(f) => {
+            let kind_code = bloodline.ViolationKind.code(f.violation.kind)
+            let kind_name = violation_kind_name(f.violation.kind)
+            let hash_hex = bloodline.hex64(f.trace_hash)
+            "[{\"seed\":\"${f.seed}\",\"kind\":${kind_code},\"name\":\"${kind_name}\",\"event_index\":${f.event_index},\"time_us\":\"${f.time_us}\",\"trace_hash\":\"${hash_hex}\"}]"
+        },
+    }
+    "{\"schema\":\"bloodline.run/1\",\"engine_version\":\"${ENGINE_VERSION}\",\"config\":\"${cfg_b64}\",\"seeds\":{\"start\":\"${seed}\",\"count\":\"1\",\"completed\":\"1\"},\"failures\":${failures_json},\"events\":\"${steps}\",\"elapsed_ms\":${elapsed_ms}}\n"
+}
+
+/// Format RFC-0013 human-readable text output for a replay run (violation or clean).
+pub fn format_replay_text(
+    cfg: bloodline.Config,
+    seed: u64,
+    records: u64,
+    trace_hash: u64,
+    failure: Option<FailureReport>,
+) -> str {
+    match failure {
+        .None => {
+            let hash_hex = bloodline.hex64(trace_hash)
+            "seed ${seed}: ok (${records} records, trace_hash=${hash_hex})\n"
+        },
+        .Some(f) => {
+            let cfg_b64 = bloodline.Config.encode_base64url(cfg)
+            let name = violation_kind_name(f.violation.kind)
+            let t_str = format_time_ms_sec(f.time_us)
+            "seed ${seed}: ${name} at event ${f.event_index} (t=${t_str}, node ${f.violation.node}, aux ${f.violation.aux})\n  replay: bloodline replay --chaos ${cfg_b64} --seed ${seed}\n  shrink: bloodline shrink --chaos ${cfg_b64} --seed ${seed}\n  view:   https://abdelstark.github.io/bloodline/play/?seed=${seed}&chaos=${cfg_b64}\n"
+        },
+    }
+}
+
+/// Format decoded records in `[range.from, range.from + count)` using `bloodline.format_record_line`.
+pub fn format_printed_records(records: [bloodline.LogRecord], range: PrintRange) -> str {
+    let total = records.len()
+    if range.from >= total {
+        return ""
+    }
+    let end = match range.count {
+        .None => total,
+        .Some(c) => {
+            let avail = total - range.from
+            if c < avail { range.from + c } else { total }
+        },
+    }
+    let out = Vec.new<u8>()
+    let i = range.from
+    while i < end {
+        let line = bloodline.format_record_line(i, records[i])
+        let j: u64 = 0u64
+        while j < line.len() {
+            out.push(line.byte(j))
+            j += 1u64
+        }
+        out.push(10u8) // '\n'
+        i += 1u64
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Pure result verification and formatting step for `replay` (shared by production and tests).
+/// Compares both runs' `trace_hash`, writes `--log` atomically if requested, formats stdout text,
+/// and returns `(stdout_text, exit_code)`.
+priv fn finalize_replay(
+    opts: ReplayOptions,
+    res1: bloodline.RunResult,
+    res2: bloodline.RunResult,
+    elapsed_ms: u64,
+) -> (str, u8) needs { std.sys.Fs } fails { CliError } {
+    if res1.trace_hash != res2.trace_hash {
+        let h1 = bloodline.hex64(res1.trace_hash)
+        let h2 = bloodline.hex64(res2.trace_hash)
+        fail CliError.Nondeterminism {
+            message: "nondeterminism detected for seed ${opts.seed}: run 1 hash ${h1} != run 2 hash ${h2}",
+        }
+    }
+
+    match opts.log_path {
+        .Some(path) => write_file_atomic(path, res1.log)?,
+        .None => {},
+    }
+
+    let decoded_records = if opts.print_range.is_some() || res1.violation.is_some() {
+        match try bloodline.decode_log(res1.log) {
+            .Ok(ev_log) => ev_log.records,
+            .Err(_) => Vec.new<bloodline.LogRecord>(),
+        }
+    } else {
+        Vec.new<bloodline.LogRecord>()
+    }
+
+    let failure = match res1.violation {
+        .None => Option.None<FailureReport>,
+        .Some(v) => {
+            let (ev_idx, t_us) = violation_location(decoded_records)
+            Option.Some(FailureReport {
+                seed: opts.seed,
+                violation: v,
+                event_index: ev_idx,
+                time_us: t_us,
+                trace_hash: res1.trace_hash,
+            })
+        },
+    }
+
+    let stdout_text = if opts.json {
+        format_replay_json(opts.cfg, opts.seed, res1.steps, elapsed_ms, failure)
+    } else {
+        match opts.print_range {
+            .Some(range) => format_printed_records(decoded_records, range),
+            .None => format_replay_text(opts.cfg, opts.seed, res1.records, res1.trace_hash, failure),
+        }
+    }
+
+    let exit_code = match res1.violation {
+        .Some(_) => EXIT_VIOLATION,
+        .None => EXIT_OK,
+    }
+    (stdout_text, exit_code)
+}
+
+priv fn run_once(cfg: bloodline.Config, seed: u64, keep_log: bool) -> bloodline.RunResult fails { CliError } {
+    let filter = bloodline.FaultFilter.All
+    match try bloodline_examples.run_protocol(cfg, seed, filter, keep_log) {
+        .Ok(res) => res,
+        .Err(err) => match err {
+            .NotAvailable { protocol } => fail CliError.InvalidConfig {
+                message: "protocol code ${protocol} is not available yet (supported: echo)",
+            },
+        },
+    }
+}
+
+/// Execute `bloodline replay` (runs seed twice to check determinism, exports `--log`, prints stdout).
+pub fn execute_replay(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let opts = parse_replay_args(args)?
+    let start_ns = std.perf.now_ns()
+    let res1 = run_once(opts.cfg, opts.seed, true)?
+    let res2 = run_once(opts.cfg, opts.seed, false)?
+    let end_ns = std.perf.now_ns()
+    let elapsed_ms = if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+    let (out, code) = finalize_replay(opts, res1, res2, elapsed_ms)?
+    write_stdout(out)?
+    code
+}
