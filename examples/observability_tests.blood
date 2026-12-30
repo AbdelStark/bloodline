@@ -1,0 +1,224 @@
+namespace bloodline_examples
+
+/// Verify exact 1-to-1 bijection between `RunResult.faults` and `RecordKind.Fault`
+/// records in the decoded event log (OBS-LOG-2).
+priv fn check_fault_bijection(fired: [bloodline.FiredFault], records: [bloodline.LogRecord]) -> bool {
+    let fault_ids = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < records.len() {
+        if records[i].kind == bloodline.RecordKind.Fault {
+            fault_ids.push(records[i].a)
+        }
+        i += 1u64
+    }
+    if fault_ids.len() != fired.len() {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < fired.len() {
+        if fault_ids[j] != fired[j].id {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn bytes_contain_subseq(haystack: [u8], needle: [u8]) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn str_contains_obs(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "OBS-LOG-2: exact 1-to-1 bijection between RunResult.faults and Fault records" {
+    let cfg = bloodline.Config.profile(.Echo, .Storm)
+    cfg.max_events = 3_000u32
+    cfg.rollback_ppm = 200_000u32
+
+    let res = match try run_protocol(cfg, 7u64, bloodline.FaultFilter.All, true) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let decoded = match try bloodline.decode_log(res.log) {
+        .Ok(ev) => ev,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Non-vacuity: ensure multiple fault classes actually fired.
+    assert res.faults.len() > 20u64
+    let seen_mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < res.faults.len() {
+        let kind = (res.faults[i].id >> 56u64).to_u32()
+        if kind >= 1u32 && kind <= 10u32 {
+            seen_mask = seen_mask | (1u32 << kind)
+        }
+        i += 1u64
+    }
+    // Drop(1), Reorder(3), Partition(4), Crash(5), Drift(10) must all fire under storm.
+    assert (seen_mask & (1u32 << 1u32)) != 0u32
+    assert (seen_mask & (1u32 << 3u32)) != 0u32
+    assert (seen_mask & (1u32 << 4u32)) != 0u32
+    assert (seen_mask & (1u32 << 5u32)) != 0u32
+    assert (seen_mask & (1u32 << 10u32)) != 0u32
+
+    // Positive check: exact bijection holds.
+    assert check_fault_bijection(res.faults, decoded.records)
+
+    // Negative check (TEST-2): removing one Fault record from the log must be rejected.
+    let mutated = Vec.new<bloodline.LogRecord>()
+    let dropped_one = false
+    let k: u64 = 0u64
+    while k < decoded.records.len() {
+        let rec = decoded.records[k]
+        if !dropped_one && rec.kind == bloodline.RecordKind.Fault {
+            dropped_one = true
+        } else {
+            mutated.push(rec)
+        }
+        k += 1u64
+    }
+    assert dropped_one
+    assert !check_fault_bijection(res.faults, mutated)
+}
+
+priv layer MarkerProto: bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    fn boot(_node: bloodline.NodeId) fails { bloodline.Crash } {
+        bloodline.Clock.set_timer(0u8, 5_000u64)
+    }
+
+    fn on_request(node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {
+        // Distinctive 16-byte marker ("DEADBEEF" + "SECRET_M" ASCII bytes).
+        let marker: [u8; 16] = [
+            0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+            0x53u8, 0x45u8, 0x43u8, 0x52u8,
+            0x45u8, 0x54u8, 0x5Fu8, 0x4Du8,
+            0x41u8, 0x52u8, 0x4Bu8, 0x21u8,
+        ]
+        bloodline.Disk.write(0u8, 0u64, marker)?
+        bloodline.Disk.fsync(0u8)?
+        let me: u8 = node
+        let peer: u8 = if me == 0u8 { 1u8 } else { 0u8 }
+        bloodline.Net.send(bloodline.NodeId(peer), marker)?
+    }
+
+    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+
+    fn on_timer(_node: bloodline.NodeId, _timer_id: bloodline.TimerId) fails { bloodline.Crash } {}
+
+    fn on_crash(_node: bloodline.NodeId) {}
+}
+
+test "RED-1: message and disk payload bytes never appear in the binary or formatted log" {
+    let cfg = bloodline.Config.profile(.Echo, .Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 100u32
+
+    let res = provide { bloodline.Sim, MarkerProto, bloodline.Builtin(bloodline.MonitorSet.echo()) } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, true)
+    }
+    let decoded = match try bloodline.decode_log(res.log) {
+        .Ok(ev) => ev,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Non-vacuity: verify writes, fsyncs, sends, and deliveries actually occurred.
+    let writes: u64 = 0u64
+    let sends: u64 = 0u64
+    let delivers: u64 = 0u64
+    let i: u64 = 0u64
+    while i < decoded.records.len() {
+        let r = decoded.records[i]
+        if r.kind == bloodline.RecordKind.Write {
+            writes += 1u64
+        } else if r.kind == bloodline.RecordKind.Send {
+            sends += 1u64
+        } else if r.kind == bloodline.RecordKind.Deliver {
+            delivers += 1u64
+        }
+        let line = bloodline.format_record_line(i, r)
+        assert !str_contains_obs(line, "SECRET_M")
+        i += 1u64
+    }
+    assert writes > 0u64
+    assert sends > 0u64
+    assert delivers > 0u64
+
+    let full_marker: [u8; 16] = [
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+        0x53u8, 0x45u8, 0x43u8, 0x52u8,
+        0x45u8, 0x54u8, 0x5Fu8, 0x4Du8,
+        0x41u8, 0x52u8, 0x4Bu8, 0x21u8,
+    ]
+    let ascii_marker: [u8; 8] = [
+        0x53u8, 0x45u8, 0x43u8, 0x52u8,
+        0x45u8, 0x54u8, 0x5Fu8, 0x4Du8,
+    ]
+    assert !bytes_contain_subseq(res.log, full_marker)
+    assert !bytes_contain_subseq(res.log, ascii_marker)
+}
