@@ -784,3 +784,107 @@ test "Raft bug modes catch violations on default profile golden seeds and pass w
     }
     assert clean6.violation is .None
 }
+
+test "shrink reduces Raft VoteAmnesia and AckBeforeFsync golden seeds to 1-minimal fault sets" {
+    // 1. VoteAmnesia golden seed 274 (storm, 3 nodes, max_events=5000).
+    let cfg_va = bloodline.Config.profile(.Raft, .Storm)
+    cfg_va.nodes = 3u8
+    cfg_va.max_events = 5_000u32
+    cfg_va.bug = 1u8
+
+    let res_va = match try bloodline.shrink(cfg_va, 274u64, bloodline.ShrinkOptions.default(), { c, filter =>
+        provide { bloodline.Sim, Raft(c.nodes, RaftBug.VoteAmnesia), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(c, 274u64, filter, false)
+        }
+    }) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert res_va.minimal
+    assert res_va.violation.kind == bloodline.ViolationKind.TwoLeaders
+    assert res_va.faults.len() > 0u64
+    assert res_va.faults.len() < res_va.initial_faults
+    assert res_va.runs <= 2_000u32
+
+    // Verify 1-minimality of VoteAmnesia shrunk result under the candidate event budget.
+    let va_init = provide { bloodline.Sim, Raft(cfg_va.nodes, RaftBug.VoteAmnesia), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg_va, 274u64, bloodline.FaultFilter.All, false)
+    }
+    let va_cand_cfg = cfg_va
+    if va_init.steps * 2u64 < va_cand_cfg.max_events.to_u64() {
+        va_cand_cfg.max_events = (va_init.steps * 2u64).to_u32()
+    }
+    let vi: u64 = 0u64
+    while vi < res_va.faults.len() {
+        let sub = Vec.new<u64>()
+        let vj: u64 = 0u64
+        while vj < res_va.faults.len() {
+            if vj != vi {
+                sub.push(res_va.faults[vj])
+            }
+            vj += 1u64
+        }
+        let check_r = provide { bloodline.Sim, Raft(va_cand_cfg.nodes, RaftBug.VoteAmnesia), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(va_cand_cfg, 274u64, bloodline.FaultFilter.Only { ids: sub }, false)
+        }
+        match check_r.violation {
+            .Some(v) => assert v.kind != bloodline.ViolationKind.TwoLeaders,
+            .None => {},
+        }
+        vi += 1u64
+    }
+
+    // 2. AckBeforeFsync golden seed 5 (storm, 3 nodes, max_events=5000).
+    let cfg_ab = bloodline.Config.profile(.Raft, .Storm)
+    cfg_ab.nodes = 3u8
+    cfg_ab.max_events = 5_000u32
+    cfg_ab.bug = 2u8
+
+    let res_ab = match try bloodline.shrink(cfg_ab, 5u64, bloodline.ShrinkOptions.default(), { c, filter =>
+        provide { bloodline.Sim, Raft(c.nodes, RaftBug.AckBeforeFsync), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(c, 5u64, filter, false)
+        }
+    }) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert res_ab.minimal
+    assert res_ab.violation.kind == bloodline.ViolationKind.CommittedEntryLost
+    assert res_ab.faults.len() > 0u64
+    assert res_ab.faults.len() < res_ab.initial_faults
+    assert res_ab.runs <= 2_000u32
+
+    // Verify 1-minimality of AckBeforeFsync shrunk result under the candidate event budget.
+    let ab_init = provide { bloodline.Sim, Raft(cfg_ab.nodes, RaftBug.AckBeforeFsync), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg_ab, 5u64, bloodline.FaultFilter.All, false)
+    }
+    let ab_cand_cfg = cfg_ab
+    if ab_init.steps * 2u64 < ab_cand_cfg.max_events.to_u64() {
+        ab_cand_cfg.max_events = (ab_init.steps * 2u64).to_u32()
+    }
+    let ai: u64 = 0u64
+    while ai < res_ab.faults.len() {
+        let sub = Vec.new<u64>()
+        let aj: u64 = 0u64
+        while aj < res_ab.faults.len() {
+            if aj != ai {
+                sub.push(res_ab.faults[aj])
+            }
+            aj += 1u64
+        }
+        let check_r = provide { bloodline.Sim, Raft(ab_cand_cfg.nodes, RaftBug.AckBeforeFsync), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(ab_cand_cfg, 5u64, bloodline.FaultFilter.Only { ids: sub }, false)
+        }
+        match check_r.violation {
+            .Some(v) => assert v.kind != bloodline.ViolationKind.CommittedEntryLost,
+            .None => {},
+        }
+        ai += 1u64
+    }
+}

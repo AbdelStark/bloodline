@@ -1,0 +1,664 @@
+namespace bloodline
+
+/// Configuration for the four-phase trace shrinker (RFC-0008#interface).
+@derive(Copy, Eq, Show)
+pub struct ShrinkOptions {
+    max_runs: u32,
+}
+
+/// Default shrinker options (`max_runs = 2_000`, RFC-0008#interface).
+pub fn ShrinkOptions.default() -> ShrinkOptions {
+    ShrinkOptions { max_runs: 2_000u32 }
+}
+
+/// Result of shrinking a failing `(config, seed)` run (RFC-0008#interface).
+@derive(Eq, Show)
+pub struct ShrinkResult {
+    faults: Vec<u64>,
+    violation: Violation,
+    event_index: u64,
+    runs: u32,
+    minimal: bool,
+    initial_faults: u64,
+}
+
+/// Error returned when a run cannot be shrunk (RFC-0008#interface).
+@derive(Copy, Eq, Show)
+pub enum ShrinkError {
+    NoViolation,
+    Unstable,
+}
+
+priv struct CacheEntry {
+    matched: bool,
+    violation: Option<Violation>,
+    event_index: u64,
+    fired: Vec<FiredFault>,
+}
+
+priv enum EvalOutcome {
+    HitMatch {
+        violation: Violation,
+        event_index: u64,
+        fired: Vec<FiredFault>,
+    },
+    NoMatch,
+    BudgetExhausted,
+}
+
+priv struct ShrinkState {
+    cand_cfg: Config,
+    target_kind: ViolationKind,
+    max_runs: u32,
+    runs: u32,
+    initial_faults: u64,
+    best_faults: Vec<FiredFault>,
+    best_violation: Violation,
+    best_event_index: u64,
+    cache: std.Map<str, CacheEntry>,
+}
+
+/// Extracts the 8-bit `DrawKind` wire code from a 64-bit fault identifier (RFC-0002).
+priv fn fault_class_code(id: u64) -> u8 {
+    ((id >> 56u64) & 0xFFu64).to_u8()
+}
+
+/// Iterative bottom-up mergesort of `FiredFault` by ascending `id`, removing duplicates.
+priv fn normalize_faults(raw: Vec<FiredFault>) -> Vec<FiredFault> {
+    let n = raw.len()
+    if n == 0u64 {
+        return Vec.new<FiredFault>()
+    }
+
+    let a = Vec.new<FiredFault>()
+    let i: u64 = 0u64
+    while i < n {
+        a.push(raw[i])
+        i += 1u64
+    }
+
+    let width: u64 = 1u64
+    while width < n {
+        let b = Vec.new<FiredFault>()
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let p = left
+            let q = mid
+            while p < mid && q < right {
+                if a[p].id <= a[q].id {
+                    b.push(a[p])
+                    p += 1u64
+                } else {
+                    b.push(a[q])
+                    q += 1u64
+                }
+            }
+            while p < mid {
+                b.push(a[p])
+                p += 1u64
+            }
+            while q < right {
+                b.push(a[q])
+                q += 1u64
+            }
+            left += width * 2u64
+        }
+        a = b
+        width = width * 2u64
+    }
+
+    let out = Vec.new<FiredFault>()
+    let j: u64 = 0u64
+    while j < a.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64].id != a[j].id {
+            out.push(a[j])
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Extracts sorted fault identifiers from a normalized `FiredFault` list.
+priv fn fault_ids(faults: Vec<FiredFault>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < faults.len() {
+        out.push(faults[i].id)
+        i += 1u64
+    }
+    out
+}
+
+/// Clones a `Vec<u64>`.
+priv fn clone_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Clones a `Vec<FiredFault>`.
+priv fn clone_fired_vec(src: Vec<FiredFault>) -> Vec<FiredFault> {
+    let out = Vec.new<FiredFault>()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Builds a canonical string cache key from a sorted list of fault identifiers.
+priv fn cache_key(ids: Vec<u64>) -> str {
+    let key = ""
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let h = hex64(ids[i])
+        if i == 0u64 {
+            key = h
+        } else {
+            key = "${key},${h}"
+        }
+        i += 1u64
+    }
+    key
+}
+
+/// Extracts the 0-based triggering record index before `Violation` if the log was recorded,
+/// matching `cli/replay.blood` and RFC-0007, else falls back to `res.steps`.
+priv fn result_event_index(res: RunResult) -> u64 {
+    if res.log.len() > 0u64 {
+        match try decode_log(res.log) {
+            .Ok(ev_log) => {
+                let i: u64 = 0u64
+                while i < ev_log.records.len() {
+                    if ev_log.records[i].kind == RecordKind.Violation {
+                        return if i > 0u64 { i - 1u64 } else { 0u64 }
+                    }
+                    i += 1u64
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    res.steps
+}
+
+/// Returns sorted distinct epochs present in `faults`.
+priv fn sorted_epochs(faults: Vec<FiredFault>) -> Vec<u64> {
+    let n = faults.len()
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+
+    let a = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        a.push(faults[i].epoch)
+        i += 1u64
+    }
+
+    let width: u64 = 1u64
+    while width < n {
+        let b = Vec.new<u64>()
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let p = left
+            let q = mid
+            while p < mid && q < right {
+                if a[p] <= a[q] {
+                    b.push(a[p])
+                    p += 1u64
+                } else {
+                    b.push(a[q])
+                    q += 1u64
+                }
+            }
+            while p < mid {
+                b.push(a[p])
+                p += 1u64
+            }
+            while q < right {
+                b.push(a[q])
+                q += 1u64
+            }
+            left += width * 2u64
+        }
+        a = b
+        width = width * 2u64
+    }
+
+    let out = Vec.new<u64>()
+    let j: u64 = 0u64
+    while j < a.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64] != a[j] {
+            out.push(a[j])
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Returns `true` iff `epoch` lies inside `epochs[start..end]` (binary search on sorted slice).
+priv fn epoch_in_slice(epochs: Vec<u64>, start: u64, end: u64, target: u64) -> bool {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = epochs[mid]
+        if cur == target {
+            return true
+        } else if cur < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Builds a `ShrinkResult` from the current best state.
+priv fn build_result(st: ShrinkState, minimal: bool) -> ShrinkResult {
+    ShrinkResult {
+        faults: fault_ids(st.best_faults),
+        violation: st.best_violation,
+        event_index: st.best_event_index,
+        runs: st.runs,
+        minimal,
+        initial_faults: st.initial_faults,
+    }
+}
+
+/// Evaluates candidate fault set `ids` using the run cache and budget.
+priv fn eval_candidate(
+    mut st: ShrinkState,
+    ids: Vec<u64>,
+    run: (Config, FaultFilter) -> RunResult,
+) -> EvalOutcome {
+    let key = cache_key(ids)
+    match try st.cache.get(key) {
+        .Ok(entry) => {
+            if entry.matched {
+                match entry.violation {
+                    .Some(v) => {
+                        return EvalOutcome.HitMatch {
+                            violation: v,
+                            event_index: entry.event_index,
+                            fired: clone_fired_vec(entry.fired),
+                        }
+                    },
+                    .None => return EvalOutcome.NoMatch,
+                }
+            }
+            return EvalOutcome.NoMatch
+        },
+        .Err(_) => {},
+    }
+
+    if st.runs >= st.max_runs {
+        return EvalOutcome.BudgetExhausted
+    }
+
+    st.runs += 1u32
+    let res = run(st.cand_cfg, FaultFilter.Only { ids: clone_u64_vec(ids) })
+    let ev_idx = result_event_index(res)
+    let fired = normalize_faults(res.faults)
+    match res.violation {
+        .Some(v) => {
+            if v.kind == st.target_kind {
+                st.cache.insert(key, CacheEntry {
+                    matched: true,
+                    violation: Option.Some(v),
+                    event_index: ev_idx,
+                    fired: clone_fired_vec(fired),
+                })
+                return EvalOutcome.HitMatch {
+                    violation: v,
+                    event_index: ev_idx,
+                    fired,
+                }
+            }
+        },
+        .None => {},
+    }
+
+    st.cache.insert(key, CacheEntry {
+        matched: false,
+        violation: Option.None<Violation>,
+        event_index: ev_idx,
+        fired: Vec.new<FiredFault>(),
+    })
+    EvalOutcome.NoMatch
+}
+
+/// Applies a matching candidate outcome to `st`, updating the best failing set.
+priv fn accept_match(
+    mut st: ShrinkState,
+    v: Violation,
+    ev_idx: u64,
+    fired: Vec<FiredFault>,
+) {
+    st.best_faults = clone_fired_vec(fired)
+    st.best_violation = v
+    st.best_event_index = ev_idx
+}
+
+/// Computes the lowered `max_events` for candidate runs (`2 * steps`, clamped to `1..=10_000_000`
+/// and never exceeding `cfg.max_events`, RFC-0008#algorithm).
+priv fn lowered_candidate_config(cfg: Config, original_steps: u64) -> Config {
+    let limit64 = if original_steps == 0u64 {
+        1u64
+    } else if original_steps > 5_000_000u64 {
+        10_000_000u64
+    } else {
+        original_steps * 2u64
+    }
+    let limit = limit64.to_u32()
+    let out = cfg
+    if limit < out.max_events {
+        out.max_events = limit
+    }
+    out
+}
+
+/// Four-phase deterministic trace shrinker (RFC-0008#algorithm).
+///
+/// 1. Phase 1 (classes): removes each fault class in RFC-0008 order.
+/// 2. Phase 2 (epochs): Zeller-Hildebrandt `ddmin` over epoch groups.
+/// 3. Phase 3 (faults): Zeller-Hildebrandt `ddmin` over single fault IDs.
+/// 4. Phase 4 (sweep): repeats single-ID removal until a full pass removes nothing.
+pub fn shrink(
+    cfg: Config,
+    seed: u64,
+    opts: ShrinkOptions,
+    run: (Config, FaultFilter) -> RunResult,
+) -> ShrinkResult fails { ShrinkError } {
+    let _seed_marker = seed
+    let max_runs = if opts.max_runs == 0u32 { 1u32 } else { opts.max_runs }
+
+    // Initial run with FaultFilter.All.
+    let init_res = run(cfg, FaultFilter.All)
+    let init_viol = match init_res.violation {
+        .Some(v) => v,
+        .None => fail ShrinkError.NoViolation,
+    }
+    let init_ev_idx = result_event_index(init_res)
+    let init_faults = normalize_faults(init_res.faults)
+    let initial_count = init_faults.len()
+
+    let st = ShrinkState {
+        cand_cfg: lowered_candidate_config(cfg, init_res.steps),
+        target_kind: init_viol.kind,
+        max_runs,
+        runs: 1u32,
+        initial_faults: initial_count,
+        best_faults: clone_fired_vec(init_faults),
+        best_violation: init_viol,
+        best_event_index: init_ev_idx,
+        cache: std.Map.new<str, CacheEntry>(),
+    }
+
+    // If budget is already spent (e.g. max_runs == 1), return best candidate with minimal = false.
+    if st.runs >= st.max_runs {
+        return build_result(st, false)
+    }
+
+    // Reproducibility check: C = fired(Only(C)) must reproduce the same violation kind.
+    let init_ids = fault_ids(st.best_faults)
+    st.runs += 1u32
+    let check_res = run(cfg, FaultFilter.Only { ids: clone_u64_vec(init_ids) })
+    let check_viol = match check_res.violation {
+        .Some(v) => {
+            if v.kind != st.target_kind {
+                fail ShrinkError.Unstable
+            }
+            v
+        },
+        .None => fail ShrinkError.Unstable,
+    }
+    let check_ev_idx = result_event_index(check_res)
+    let check_fired = normalize_faults(check_res.faults)
+    st.cache.insert(cache_key(init_ids), CacheEntry {
+        matched: true,
+        violation: Option.Some(check_viol),
+        event_index: check_ev_idx,
+        fired: clone_fired_vec(check_fired),
+    })
+    accept_match(mut st, check_viol, check_ev_idx, check_fired)
+
+    // Phase 1: Classes, in exact RFC-0008 order:
+    // ClockJump, Drift, Duplicate, Reorder, SectorTear, SectorLose, Drop, Partition, Crash, Rollback.
+    let class_order: [u8; 10] = [
+        DrawKind.code(DrawKind.ClockJump),
+        DrawKind.code(DrawKind.Drift),
+        DrawKind.code(DrawKind.Duplicate),
+        DrawKind.code(DrawKind.Reorder),
+        DrawKind.code(DrawKind.SectorTear),
+        DrawKind.code(DrawKind.SectorLose),
+        DrawKind.code(DrawKind.Drop),
+        DrawKind.code(DrawKind.Partition),
+        DrawKind.code(DrawKind.Crash),
+        DrawKind.code(DrawKind.Rollback),
+    ]
+    let ci: u64 = 0u64
+    while ci < 10u64 {
+        let cls = class_order[ci]
+        let without = Vec.new<u64>()
+        let fi: u64 = 0u64
+        while fi < st.best_faults.len() {
+            let f = st.best_faults[fi]
+            if fault_class_code(f.id) != cls {
+                without.push(f.id)
+            }
+            fi += 1u64
+        }
+        if without.len() < st.best_faults.len() {
+            match eval_candidate(mut st, without, run) {
+                .HitMatch { violation, event_index, fired } => {
+                    accept_match(mut st, violation, event_index, fired)
+                },
+                .NoMatch => {},
+                .BudgetExhausted => return build_result(st, false),
+            }
+        }
+        ci += 1u64
+    }
+
+    // Phase 2: Epochs — ddmin over groups of C sharing an epoch (ascending).
+    let epochs = sorted_epochs(st.best_faults)
+    let ep_n: u64 = 2u64
+    while epochs.len() >= 2u64 {
+        let glen = epochs.len()
+        let parts = if ep_n > glen { glen } else { ep_n }
+        let reduced = false
+
+        // 2a. Try each chunk (subset of epochs).
+        let pi: u64 = 0u64
+        while pi < parts && !reduced {
+            let start = (pi * glen) / parts
+            let end = ((pi + 1u64) * glen) / parts
+            let cand = Vec.new<u64>()
+            let fi: u64 = 0u64
+            while fi < st.best_faults.len() {
+                let f = st.best_faults[fi]
+                if epoch_in_slice(epochs, start, end, f.epoch) {
+                    cand.push(f.id)
+                }
+                fi += 1u64
+            }
+            if cand.len() < st.best_faults.len() {
+                match eval_candidate(mut st, cand, run) {
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
+                        epochs = sorted_epochs(st.best_faults)
+                        ep_n = 2u64
+                        reduced = true
+                    },
+                    .NoMatch => {},
+                    .BudgetExhausted => return build_result(st, false),
+                }
+            }
+            pi += 1u64
+        }
+
+        // 2b. Try each complement (when parts > 2; for parts == 2 complements equal subsets).
+        if !reduced && parts > 2u64 {
+            let qi: u64 = 0u64
+            while qi < parts && !reduced {
+                let start = (qi * glen) / parts
+                let end = ((qi + 1u64) * glen) / parts
+                let cand = Vec.new<u64>()
+                let fi: u64 = 0u64
+                while fi < st.best_faults.len() {
+                    let f = st.best_faults[fi]
+                    if !epoch_in_slice(epochs, start, end, f.epoch) {
+                        cand.push(f.id)
+                    }
+                    fi += 1u64
+                }
+                if cand.len() < st.best_faults.len() {
+                    match eval_candidate(mut st, cand, run) {
+                        .HitMatch { violation, event_index, fired } => {
+                            accept_match(mut st, violation, event_index, fired)
+                            epochs = sorted_epochs(st.best_faults)
+                            let next_n = if parts > 2u64 { parts - 1u64 } else { 2u64 }
+                            ep_n = if next_n > epochs.len() { epochs.len() } else { next_n }
+                            if ep_n < 2u64 {
+                                ep_n = 2u64
+                            }
+                            reduced = true
+                        },
+                        .NoMatch => {},
+                        .BudgetExhausted => return build_result(st, false),
+                    }
+                }
+                qi += 1u64
+            }
+        }
+
+        if !reduced {
+            if parts >= glen {
+                break
+            }
+            let doubled = parts * 2u64
+            ep_n = if doubled > glen { glen } else { doubled }
+        }
+    }
+
+    // Phase 3: Faults — ddmin over single fault identifiers (ascending).
+    let f_n: u64 = 2u64
+    while st.best_faults.len() >= 2u64 {
+        let flen = st.best_faults.len()
+        let parts = if f_n > flen { flen } else { f_n }
+        let reduced = false
+
+        // 3a. Try each chunk.
+        let pi: u64 = 0u64
+        while pi < parts && !reduced {
+            let start = (pi * flen) / parts
+            let end = ((pi + 1u64) * flen) / parts
+            let cand = Vec.new<u64>()
+            let fi = start
+            while fi < end {
+                cand.push(st.best_faults[fi].id)
+                fi += 1u64
+            }
+            if cand.len() < flen {
+                match eval_candidate(mut st, cand, run) {
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
+                        f_n = 2u64
+                        reduced = true
+                    },
+                    .NoMatch => {},
+                    .BudgetExhausted => return build_result(st, false),
+                }
+            }
+            pi += 1u64
+        }
+
+        // 3b. Try each complement (when parts > 2).
+        if !reduced && parts > 2u64 {
+            let qi: u64 = 0u64
+            while qi < parts && !reduced {
+                let start = (qi * flen) / parts
+                let end = ((qi + 1u64) * flen) / parts
+                let cand = Vec.new<u64>()
+                let fi: u64 = 0u64
+                while fi < flen {
+                    if fi < start || fi >= end {
+                        cand.push(st.best_faults[fi].id)
+                    }
+                    fi += 1u64
+                }
+                if cand.len() < flen {
+                    match eval_candidate(mut st, cand, run) {
+                        .HitMatch { violation, event_index, fired } => {
+                            accept_match(mut st, violation, event_index, fired)
+                            let next_n = if parts > 2u64 { parts - 1u64 } else { 2u64 }
+                            let cur_len = st.best_faults.len()
+                            f_n = if next_n > cur_len { cur_len } else { next_n }
+                            if f_n < 2u64 {
+                                f_n = 2u64
+                            }
+                            reduced = true
+                        },
+                        .NoMatch => {},
+                        .BudgetExhausted => return build_result(st, false),
+                    }
+                }
+                qi += 1u64
+            }
+        }
+
+        if !reduced {
+            if parts >= flen {
+                break
+            }
+            let doubled = parts * 2u64
+            f_n = if doubled > flen { flen } else { doubled }
+        }
+    }
+
+    // Phase 4: Sweep — repeat single-ID removal until a full pass removes nothing.
+    while true {
+        let removed_any = false
+        let pass_ids = fault_ids(st.best_faults)
+        let pi: u64 = 0u64
+        while pi < pass_ids.len() {
+            let target_id = pass_ids[pi]
+            let without = Vec.new<u64>()
+            let fi: u64 = 0u64
+            while fi < st.best_faults.len() {
+                let id = st.best_faults[fi].id
+                if id != target_id {
+                    without.push(id)
+                }
+                fi += 1u64
+            }
+            if without.len() < st.best_faults.len() {
+                match eval_candidate(mut st, without, run) {
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
+                        removed_any = true
+                    },
+                    .NoMatch => {},
+                    .BudgetExhausted => return build_result(st, false),
+                }
+            }
+            pi += 1u64
+        }
+        if !removed_any {
+            break
+        }
+    }
+
+    build_result(st, true)
+}
