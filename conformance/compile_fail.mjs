@@ -173,6 +173,10 @@ export function runCompileFailSuite({
 
   try {
     fs.cpSync(coreDir, path.join(tmpRoot, 'core'), { recursive: true });
+    const rootLock = path.join(path.dirname(coreDir), 'package.lock');
+    if (fs.existsSync(rootLock)) {
+      fs.copyFileSync(rootLock, path.join(tmpRoot, 'package.lock'));
+    }
     const pkgDir = path.join(tmpRoot, 'cf_case');
     fs.mkdirSync(pkgDir, { recursive: true });
 

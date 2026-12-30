@@ -1,0 +1,322 @@
+namespace bloodline
+
+/// Sequential key-value register action carrying its observed result for `verify.Spec.try_linearizable`.
+/// State is the highest write log index applied so far (`0` initially).
+@derive(Copy, Eq, Hash, Show)
+priv enum KvLinearOp {
+    Write { index: u64 },
+    Read { applied: u64 },
+}
+
+@derive(Copy)
+priv struct KvLinearModel {}
+
+impl verify.Model<u64, KvLinearOp> for KvLinearModel {
+    fn init(_m: KvLinearModel, mut out: Vec<u64>) {
+        out.push(0u64)
+    }
+
+    fn actions(_m: KvLinearModel, _s: u64, mut _out: Vec<KvLinearOp>) {}
+
+    fn step(_m: KvLinearModel, s: u64, a: KvLinearOp) -> Option<u64> {
+        match a {
+            .Write { index } => if index > s { Option.Some(index) } else { Option.None<u64> },
+            .Read { applied } => if applied == s { Option.Some(s) } else { Option.None<u64> },
+        }
+    }
+}
+
+impl verify.Named<KvLinearOp> for KvLinearModel {
+    fn action_name(_m: KvLinearModel, a: KvLinearOp) -> str {
+        match a {
+            .Write { index } => "Write(${index})",
+            .Read { applied } => "Read(${applied})",
+        }
+    }
+}
+
+priv fn lin_splitmix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimWriteOp {
+    req_id: u32,
+    invoke_t: u64,
+    commit_t: u64,
+    return_t: u64,
+    log_index: u64,
+    ack_index: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimReadOp {
+    req_id: u32,
+    time_t: u64,
+    applied: u64,
+}
+
+/// Evaluate a generated history through bloodline's online Raft monitor (`StaleRead` + `OrderViolation`).
+/// Returns `true` iff the online monitor reports zero violations.
+priv fn check_online_monitor(writes: Vec<SimWriteOp>, reads: Vec<SimReadOp>, max_t: u64) -> bool {
+    let ok = true
+    provide { Builtin(MonitorSet.raft()) } {
+        // Node 0 elected leader in term 1 at t = 0.
+        if Monitor.observe(rec_observe(0u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .Some(_) {
+            ok = false
+        }
+        // Step discrete timestamps 1..=max_t emitting Request, EntryAppended/EntryCommitted, RequestAcked, ReadServed.
+        let t: u64 = 1u64
+        while t <= max_t && ok {
+            // 1. Client write invocations at time t.
+            let wi: u64 = 0u64
+            while wi < writes.len() && ok {
+                let w = writes[wi]
+                if w.invoke_t == t {
+                    if Monitor.observe(rec_request(t, 0u8, w.req_id.to_u64(), w.log_index)) is .Some(_) {
+                        ok = false
+                    }
+                }
+                wi += 1u64
+            }
+            // 2. Log append + commit at time t (in ascending log_index order).
+            let ci: u64 = 0u64
+            while ci < writes.len() && ok {
+                let w = writes[ci]
+                if w.commit_t == t {
+                    let digest = w.log_index * 1009u64 + 7u64
+                    if Monitor.observe(rec_observe(t, 0u8, 3u8, 1u32, w.log_index, digest)) is .Some(_) {
+                        ok = false
+                    }
+                    if ok && Monitor.observe(rec_observe(t, 0u8, 5u8, 1u32, w.log_index, digest)) is .Some(_) {
+                        ok = false
+                    }
+                }
+                ci += 1u64
+            }
+            // 3. Write acknowledgements at time t.
+            let ai: u64 = 0u64
+            while ai < writes.len() && ok {
+                let w = writes[ai]
+                if w.return_t == t {
+                    if Monitor.observe(rec_observe(t, 0u8, 6u8, w.req_id, w.ack_index, 0u64)) is .Some(_) {
+                        ok = false
+                    }
+                }
+                ai += 1u64
+            }
+            // 4. Local lease reads served at time t (invocation and response coincide).
+            let ri: u64 = 0u64
+            while ri < reads.len() && ok {
+                let r = reads[ri]
+                if r.time_t == t {
+                    if Monitor.observe(rec_observe(t, 0u8, 7u8, r.req_id, r.applied, 0u64)) is .Some(_) {
+                        ok = false
+                    }
+                }
+                ri += 1u64
+            }
+            t += 1u64
+        }
+    }
+    ok
+}
+
+/// Evaluate the same history through `verify.Spec.try_linearizable` (Wing & Gong + Lowe's memo).
+/// Returns `true` iff `verify` proves the history linearizable (`Proof.Proved`).
+priv fn check_verify_linearizable(writes: Vec<SimWriteOp>, reads: Vec<SimReadOp>) -> bool {
+    let calls = Vec.new<verify.Call<KvLinearOp>>()
+    let wi: u64 = 0u64
+    while wi < writes.len() {
+        let w = writes[wi]
+        // Distinct client per call so only real-time order constrains cross-call serialization.
+        calls.push(verify.Call.completed<KvLinearOp>(
+            w.req_id.to_u16(),
+            w.invoke_t,
+            w.return_t,
+            0u64,
+            KvLinearOp.Write { index: w.ack_index },
+        ))
+        wi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < reads.len() {
+        let r = reads[ri]
+        calls.push(verify.Call.completed<KvLinearOp>(
+            r.req_id.to_u16(),
+            r.time_t,
+            r.time_t,
+            0u64,
+            KvLinearOp.Read { applied: r.applied },
+        ))
+        ri += 1u64
+    }
+    let s = verify.spec<KvLinearModel, u64, KvLinearOp>(KvLinearModel {})
+    let proof = verify.Spec.try_linearizable<KvLinearModel, u64, KvLinearOp>(
+        move s,
+        move calls,
+        verify.LinearOptions {
+            max_configs: 100_000u64,
+            shrink_replays: 0u64,
+            name: "kv-linearizability",
+            replay: "",
+        },
+    )
+    match proof {
+        .Proved { stats: _ } => true,
+        .Violated { id: _, detail: _, witness: _, secondary: _ } => false,
+        _ => {
+            // Budget exhaustion or internal error must never silently count as a verdict.
+            assert false
+            false
+        },
+    }
+}
+
+test "RFC-0007 linearizability cross-validation against verify across 1,000 short histories" {
+    let rng: u64 = 0x53_0007_1000u64
+    let passed_both: u64 = 0u64
+    let failed_both: u64 = 0u64
+
+    let trial: u64 = 0u64
+    while trial < 1_000u64 {
+        // Generate 4..6 writes with realistic concurrent overlap + monotonic log commit order.
+        let n_writes = 4u64 + (lin_splitmix(mut rng) % 3u64)
+        let writes = Vec.new<SimWriteOp>()
+        let prev_commit: u64 = 1u64
+        let max_t: u64 = 1u64
+
+        let i: u64 = 0u64
+        while i < n_writes {
+            let log_idx = i + 1u64
+            let commit_t = prev_commit + 1u64 + (lin_splitmix(mut rng) % 3u64)
+            // Invoke at or before commit_t (allowing concurrent overlapping writes).
+            let max_back = if commit_t > 2u64 { 3u64 } else { 1u64 }
+            let back = lin_splitmix(mut rng) % max_back
+            let invoke_t = if commit_t > back + 1u64 { commit_t - back } else { 1u64 }
+            let return_t = commit_t + (lin_splitmix(mut rng) % 3u64)
+            if return_t > max_t {
+                max_t = return_t
+            }
+            writes.push(SimWriteOp {
+                req_id: (100u64 + i).to_u32(),
+                invoke_t,
+                commit_t,
+                return_t,
+                log_index: log_idx,
+                ack_index: log_idx,
+            })
+            prev_commit = commit_t
+            i += 1u64
+        }
+
+        // Generate 2..3 lease reads at strictly increasing timestamps, each seeing the committed prefix at time_t.
+        let n_reads = 2u64 + (lin_splitmix(mut rng) % 2u64)
+        let reads = Vec.new<SimReadOp>()
+        let cur_read_t: u64 = 2u64
+        let r_i: u64 = 0u64
+        while r_i < n_reads {
+            let time_t = cur_read_t + 1u64 + (lin_splitmix(mut rng) % 3u64)
+            if time_t > max_t {
+                max_t = time_t
+            }
+            // Highest write committed at or before time_t.
+            let applied: u64 = 0u64
+            let w_j: u64 = 0u64
+            while w_j < writes.len() {
+                if writes[w_j].commit_t <= time_t && writes[w_j].log_index > applied {
+                    applied = writes[w_j].log_index
+                }
+                w_j += 1u64
+            }
+            reads.push(SimReadOp {
+                req_id: (200u64 + r_i).to_u32(),
+                time_t,
+                applied,
+            })
+            cur_read_t = time_t
+            r_i += 1u64
+        }
+
+        // Half the histories (odd trials): inject one mutation (either a mutated write ack index
+        // violating OrderViolation, or a mutated stale read index violating StaleRead).
+        if (trial & 1u64) == 1u64 {
+            let mutate_read = (trial % 4u64) == 3u64
+            let mutated = false
+            if mutate_read {
+                // Find a read where at least one write was already acknowledged strictly before r.time_t.
+                let k: u64 = reads.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let rt = reads[k].time_t
+                    let hi_ack: u64 = 0u64
+                    let wj: u64 = 0u64
+                    while wj < writes.len() {
+                        if writes[wj].return_t < rt && writes[wj].ack_index > hi_ack {
+                            hi_ack = writes[wj].ack_index
+                        }
+                        wj += 1u64
+                    }
+                    if hi_ack >= 1u64 {
+                        reads[k].applied = hi_ack - 1u64
+                        mutated = true
+                        break
+                    }
+                }
+            }
+            if !mutated {
+                // Mutate the last write that was invoked after an earlier write returned, setting its
+                // acknowledged index to `<= min_before` (so it violates real-time order while remaining
+                // a committed log index).
+                let k: u64 = writes.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    let inv = writes[k].invoke_t
+                    let hi_before: u64 = 0u64
+                    let wj: u64 = 0u64
+                    while wj < writes.len() {
+                        if wj != k && writes[wj].return_t < inv && writes[wj].ack_index > hi_before {
+                            hi_before = writes[wj].ack_index
+                        }
+                        wj += 1u64
+                    }
+                    if hi_before >= 1u64 {
+                        writes[k].ack_index = hi_before
+                        mutated = true
+                        break
+                    }
+                }
+            }
+            // If a random schedule happened to have all writes concurrent, force write[last] after write[0].
+            if !mutated {
+                let last = writes.len() - 1u64
+                writes[last].invoke_t = writes[0].return_t + 1u64
+                writes[last].commit_t = writes[last].invoke_t + 1u64
+                writes[last].return_t = writes[last].commit_t + 1u64
+                writes[last].ack_index = writes[0].ack_index
+                if writes[last].return_t > max_t {
+                    max_t = writes[last].return_t
+                }
+            }
+        }
+
+        let online_ok = check_online_monitor(writes, reads, max_t)
+        let verify_ok = check_verify_linearizable(writes, reads)
+        assert online_ok == verify_ok
+        if online_ok {
+            passed_both += 1u64
+        } else {
+            failed_both += 1u64
+        }
+
+        trial += 1u64
+    }
+
+    // Non-vacuity: exactly 500 clean histories pass both and 500 mutated histories fail both.
+    assert passed_both == 500u64
+    assert failed_both == 500u64
+}
