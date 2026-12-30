@@ -1,0 +1,215 @@
+namespace bloodline
+
+/// Selection of built-in safety monitors enabled for a run (RFC-0007#interface).
+/// `MalformedObservation` is always enabled regardless of set.
+@derive(Copy, Eq, Show)
+pub enum MonitorSet {
+    Raft,
+    Vein,
+    Echo,
+}
+
+/// Enable Raft safety checks (V1..V6 + `MalformedObservation`).
+pub fn MonitorSet.raft() -> MonitorSet {
+    MonitorSet.Raft
+}
+
+/// Enable Vein safety checks (V7 + `MalformedObservation`).
+pub fn MonitorSet.vein() -> MonitorSet {
+    MonitorSet.Vein
+}
+
+/// Enable `MalformedObservation` only (Echo conformance workload).
+pub fn MonitorSet.echo() -> MonitorSet {
+    MonitorSet.Echo
+}
+
+@derive(Copy, Eq, Show)
+priv struct BuiltinNodeView {
+    shadow_len: u64,
+    leader_term: Option<u32>,
+}
+
+priv struct BuiltinState {
+    set: MonitorSet,
+    nodes: [BuiltinNodeView; 8],
+    committed_len: u64,
+    seen_requests: Vec<u32>,
+}
+
+priv fn BuiltinState.new(set: MonitorSet) -> BuiltinState {
+    let empty_node = BuiltinNodeView {
+        shadow_len: 0u64,
+        leader_term: Option.None<u32>,
+    }
+    BuiltinState {
+        set,
+        nodes: [empty_node; 8],
+        committed_len: 0u64,
+        seen_requests: Vec.new<u32>(),
+    }
+}
+
+priv fn BuiltinState.reset(mut st: BuiltinState) {
+    let empty_node = BuiltinNodeView {
+        shadow_len: 0u64,
+        leader_term: Option.None<u32>,
+    }
+    for i in 0u64..8u64 {
+        st.nodes[i] = empty_node
+    }
+    st.committed_len = 0u64
+    st.seen_requests = Vec.new<u32>()
+}
+
+priv fn seen_req_contains(reqs: [u32], id: u32) -> bool {
+    for x in reqs {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mk_malformed(node: u8, aux: u32, a: u64, b: u64) -> Option<Violation> {
+    Option.Some(Violation {
+        kind: ViolationKind.MalformedObservation,
+        node,
+        aux,
+        a,
+        b,
+    })
+}
+
+priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violation> {
+    let _ = st.set
+    match r.kind {
+        .Epoch => {
+            if r.a == 0u64 {
+                BuiltinState.reset(mut st)
+            }
+            Option.None<Violation>
+        },
+        .Boot => {
+            let idx = r.node.to_u64()
+            if idx < 8u64 {
+                st.nodes[idx] = BuiltinNodeView {
+                    shadow_len: 0u64,
+                    leader_term: Option.None<u32>,
+                }
+            }
+            Option.None<Violation>
+        },
+        .Crash => {
+            let idx = r.node.to_u64()
+            if idx < 8u64 {
+                st.nodes[idx].leader_term = Option.None<u32>
+            }
+            Option.None<Violation>
+        },
+        .Request => {
+            let req_id = r.a.to_u32()
+            if !seen_req_contains(st.seen_requests, req_id) {
+                st.seen_requests.push(req_id)
+            }
+            Option.None<Violation>
+        },
+        .Observe => {
+            let node = r.node
+            let idx = node.to_u64()
+            if idx >= 8u64 {
+                return mk_malformed(node, r.aux, r.a, r.tag.to_u64())
+            }
+            match r.tag {
+                1u8 => {
+                    // LeaderElected
+                    st.nodes[idx].leader_term = Option.Some(r.aux)
+                    Option.None<Violation>
+                },
+                2u8 => {
+                    // SteppedDown
+                    st.nodes[idx].leader_term = Option.None<u32>
+                    Option.None<Violation>
+                },
+                3u8 => {
+                    // EntryAppended (OBS-3: indices start at 1 and are contiguous)
+                    let expected = st.nodes[idx].shadow_len + 1u64
+                    if r.a != expected {
+                        mk_malformed(node, r.aux, r.a, expected)
+                    } else {
+                        st.nodes[idx].shadow_len = expected
+                        Option.None<Violation>
+                    }
+                },
+                4u8 => {
+                    // LogTruncated
+                    let from_idx = r.a
+                    let max_from = st.nodes[idx].shadow_len + 1u64
+                    if from_idx < 1u64 || from_idx > max_from {
+                        mk_malformed(node, 0u32, from_idx, max_from)
+                    } else {
+                        st.nodes[idx].shadow_len = from_idx - 1u64
+                        Option.None<Violation>
+                    }
+                },
+                5u8 => {
+                    // EntryCommitted (OBS-3 & OBS-4: first commit for an index must come from a current leader)
+                    let index = r.a
+                    if index < 1u64 {
+                        mk_malformed(node, r.aux, index, 1u64)
+                    } else if index <= st.committed_len {
+                        Option.None<Violation>
+                    } else {
+                        let expected = st.committed_len + 1u64
+                        if index != expected {
+                            mk_malformed(node, r.aux, index, expected)
+                        } else if st.nodes[idx].leader_term is .None {
+                            mk_malformed(node, r.aux, index, 0u64)
+                        } else {
+                            st.committed_len = expected
+                            Option.None<Violation>
+                        }
+                    }
+                },
+                6u8 => {
+                    // RequestAcked (unknown request or uncommitted index -> MalformedObservation)
+                    let req_id = r.aux
+                    let index = r.a
+                    if !seen_req_contains(st.seen_requests, req_id) {
+                        mk_malformed(node, req_id, index, 0u64)
+                    } else if index < 1u64 || index > st.committed_len {
+                        mk_malformed(node, req_id, index, st.committed_len)
+                    } else {
+                        Option.None<Violation>
+                    }
+                },
+                7u8 => Option.None<Violation>,
+                8u8 => Option.None<Violation>,
+                9u8 => Option.None<Violation>,
+                _ => mk_malformed(node, r.aux, r.a, r.tag.to_u64()),
+            }
+        },
+        _ => Option.None<Violation>,
+    }
+}
+
+priv fn builtin_slot_new(set: MonitorSet) -> std.sync.Shared<std.sync.Mutex<BuiltinState>> {
+    std.sync.Shared.new_mutex<BuiltinState>(BuiltinState.new(set))
+}
+
+priv fn builtin_slot_free(move st: std.sync.Shared<std.sync.Mutex<BuiltinState>>) {
+    std.sync.Shared.release_mutex<BuiltinState>(move st)
+}
+
+/// Built-in online safety monitor layer (RFC-0007#interface).
+/// Checks `MalformedObservation` for all sets; protocol safety checks V1..V7 land in #47/#48.
+pub layer Builtin(set: MonitorSet): Monitor {
+    let st: std.sync.Shared<std.sync.Mutex<BuiltinState>> = builtin_slot_new(set)
+    defer builtin_slot_free(move st)
+
+    fn observe(r: LogRecord) -> Option<Violation> {
+        std.sync.Shared.with_mutex<BuiltinState, Option<Violation>>(st) { mut s =>
+            BuiltinState.step(mut s, r)
+        }
+    }
+}

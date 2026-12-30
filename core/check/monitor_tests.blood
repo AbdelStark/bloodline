@@ -1,0 +1,202 @@
+namespace bloodline
+
+priv layer DoubleEmitProtocol(): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+    }
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = timer
+    }
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+        // First malformed observation: gap at index 2 (expected 1)
+        Probe.emit(Observation.EntryAppended { term: 1u32, index: 2u64, digest: 111u64 })
+        // Second malformed observation in the same handler: commit without leader (OBS-4)
+        Probe.emit(Observation.EntryCommitted { term: 1u32, index: 1u64, digest: 222u64 })
+    }
+    fn on_crash(node: NodeId) {
+        let _ = node
+    }
+}
+
+priv layer CustomWrappingMonitor(
+    seen: std.sync.Shared<std.sync.Mutex<u64>>,
+): Monitor needs { Monitor } {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        std.sync.Shared.with_mutex<u64, ()>(seen) { mut n => n += 1u64 }
+        let inner = Monitor.observe(r)
+        if inner is .Some(v) {
+            return Option.Some(v)
+        }
+        if r.kind == RecordKind.Request {
+            return Option.Some(Violation {
+                kind: ViolationKind.OrderViolation,
+                node: r.node,
+                aux: r.a.to_u32(),
+                a: 0u64,
+                b: 0u64,
+            })
+        }
+        Option.None<Violation>
+    }
+}
+
+priv fn u64_slot_free(move st: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex<u64>(move st)
+}
+
+priv layer CleanMonitorProtocol(): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+    }
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = timer
+    }
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+    }
+    fn on_crash(node: NodeId) {
+        let _ = node
+    }
+}
+
+test "custom wrapping Monitor sees every record and halts run at triggering event index" {
+    let seen = std.sync.Shared.new_mutex<u64>(0u64)
+    defer u64_slot_free(move seen)
+
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 20u32
+    cfg.client_interval_us = 10_000u32
+
+    let res = provide {
+        Sim,
+        CleanMonitorProtocol(),
+        Builtin(MonitorSet.echo()),
+        CustomWrappingMonitor(seen),
+    } {
+        run(cfg, 1u64, FaultFilter.All, true)
+    }
+
+    assert res.end == EndReason.Violation
+    assert res.violation == Option.Some(Violation {
+        kind: ViolationKind.OrderViolation,
+        node: 0u8,
+        aux: 0u32,
+        a: 0u64,
+        b: 0u64,
+    })
+
+    // Triggering Request record must be immediately followed by Violation record (index = viol_idx - 1).
+    match try decode_log(res.log) {
+        .Ok(dec) => {
+            let viol_idx: u64 = 0u64
+            let found = false
+            for i in 0u64..dec.records.len() {
+                if dec.records[i].kind == RecordKind.Violation {
+                    viol_idx = i
+                    found = true
+                    break
+                }
+            }
+            assert found
+            assert viol_idx >= 1u64
+            assert dec.records[viol_idx - 1u64].kind == RecordKind.Request
+            // Custom wrapper saw Epoch, Boot, Request (3 records) before halting.
+            let count = std.sync.Shared.with_mutex<u64, u64>(seen) { mut n => n }
+            assert count == viol_idx
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "only the first violation is recorded when two occur in one handler, and handler finishes" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 20u32
+    cfg.client_interval_us = 10_000u32
+
+    let res = provide { Sim, DoubleEmitProtocol(), Builtin(MonitorSet.raft()) } {
+        run(cfg, 2u64, FaultFilter.All, true)
+    }
+
+    assert res.end == EndReason.Violation
+    // First violation is EntryAppended gap (a=2, expected b=1), NOT the second EntryCommitted.
+    assert res.violation == Option.Some(Violation {
+        kind: ViolationKind.MalformedObservation,
+        node: 0u8,
+        aux: 1u32,
+        a: 2u64,
+        b: 1u64,
+    })
+
+    match try decode_log(res.log) {
+        .Ok(dec) => {
+            let viol_count: u64 = 0u64
+            let obs_count: u64 = 0u64
+            for r in dec.records {
+                if r.kind == RecordKind.Violation { viol_count += 1u64 }
+                if r.kind == RecordKind.Observe { obs_count += 1u64 }
+            }
+            // Only the first Violation is emitted, yet the handler finished and emitted its 2nd Observe.
+            assert viol_count == 1u64
+            assert obs_count == 2u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "Builtin detects OBS-3, OBS-4, unknown request ack, and unknown observation tag" {
+    provide { Builtin(MonitorSet.raft()) } {
+        // OBS-3: contiguous EntryAppended 1, Boot reset, then 1 again is valid.
+        assert Monitor.observe(rec_observe(1u64, 0u8, 3u8, 1u32, 1u64, 100u64)) is .None
+        assert Monitor.observe(rec_boot(2u64, 0u8, 1u32)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 1u32, 1u64, 100u64)) is .None
+
+        // OBS-4: EntryCommitted without LeaderElected -> MalformedObservation.
+        let v_obs4 = Monitor.observe(rec_observe(4u64, 0u8, 5u8, 1u32, 1u64, 100u64))
+        assert v_obs4 == Option.Some(Violation {
+            kind: ViolationKind.MalformedObservation,
+            node: 0u8,
+            aux: 1u32,
+            a: 1u64,
+            b: 0u64,
+        })
+
+        // Unknown request in RequestAcked -> MalformedObservation.
+        let v_req = Monitor.observe(rec_observe(5u64, 0u8, 6u8, 99u32, 1u64, 0u64))
+        assert v_req == Option.Some(Violation {
+            kind: ViolationKind.MalformedObservation,
+            node: 0u8,
+            aux: 99u32,
+            a: 1u64,
+            b: 0u64,
+        })
+
+        // Unknown observation tag 99 -> MalformedObservation.
+        let v_tag = Monitor.observe(rec_observe(6u64, 0u8, 99u8, 0u32, 0u64, 0u64))
+        assert v_tag == Option.Some(Violation {
+            kind: ViolationKind.MalformedObservation,
+            node: 0u8,
+            aux: 0u32,
+            a: 0u64,
+            b: 99u64,
+        })
+    }
+}
