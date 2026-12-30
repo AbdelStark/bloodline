@@ -317,10 +317,13 @@ jobs:
       - name: Build the site and check its links
         run: node site/build.mjs
 
+      - name: Run site build unit tests
+        run: node --test 'site/*.test.mjs'
+
       - name: Upload the site
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: site/dist
+          path: site-dist
 
   bench:
     name: bench

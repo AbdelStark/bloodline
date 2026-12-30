@@ -1,0 +1,33 @@
+<article class="page">
+<h1>Benchmarks</h1>
+<p>Every figure on this page is read at build time from <a href="{{up}}data/baseline.json"><code>bench/baseline.json</code></a>. No number is typed by hand.</p>
+
+<h2>Baseline conditions</h2>
+<ul>
+<li>Runner: {{bench_runner}}</li>
+<li>Blood toolchain: <code>{{bench_toolchain}}</code></li>
+<li>Measured commit: <a href="{{repo}}/commit/{{bench_commit_full}}"><code>{{bench_commit}}</code></a></li>
+<li>Budget and floor rules: <a href="{{up}}docs/spec/08-performance-budget.html">Performance budget</a> and <a href="{{up}}docs/rfcs/RFC-0015-benchmarks.html">RFC-0015</a></li>
+</ul>
+
+<h2>Headline figures</h2>
+<ul>
+<li>Native 3-node Raft (default profile): <strong>{{bench_raft3_default_eps}} events/s</strong></li>
+<li>Native 3-node Raft (calm profile): <strong>{{bench_raft3_calm_eps}} events/s</strong></li>
+<li>Native 5-node Raft (storm profile): <strong>{{bench_raft5_storm_eps}} events/s</strong></li>
+<li>Native Vein recovery (storm profile): <strong>{{bench_vein1_storm_eps}} events/s</strong></li>
+<li>WebAssembly 3-node Raft (default profile): <strong>{{bench_wasm_raft3_default_eps}} events/s</strong></li>
+<li>Freestanding WebAssembly module size: <strong>{{bench_wasm_gzip_kib}} KiB</strong> ({{bench_wasm_gzip_bytes}} B gzipped)</li>
+<li>Shrink time (vote amnesia): <strong>{{bench_shrink_vote_ms}} ms</strong>; shrink time (ack before fsync): <strong>{{bench_shrink_fsync_ms}} ms</strong></li>
+</ul>
+
+<h2>Full baseline table</h2>
+<div class="table">
+<table>
+<thead><tr><th scope="col">Workload</th><th scope="col">Target</th><th scope="col">Metric</th><th scope="col">Median</th><th scope="col">Trace hash</th></tr></thead>
+<tbody>
+{{bench_rows}}
+</tbody>
+</table>
+</div>
+</article>

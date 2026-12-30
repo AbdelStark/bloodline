@@ -7,7 +7,7 @@ The source of [abdelstark.github.io/bloodline/](https://abdelstark.github.io/blo
 node site/build.mjs --serve
 ```
 
-The first command builds what the front page runs. The second one writes the site to `site/dist`, checks every internal link and serves it on http://localhost:4173. It needs Node.js 22 or later and no packages.
+The first command builds what the front page runs. The second one writes the site to `site-dist`, checks every internal link and serves it on http://localhost:4173. It needs Node.js 22 or later and no packages.
 
 | Path | Content |
 |---|---|

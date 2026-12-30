@@ -31,7 +31,7 @@
 <div class="table" tabindex="0" role="region" aria-label="Records around the cursor"><table class="log"><thead><tr><th scope="col">Record</th><th scope="col">Time</th><th scope="col">Node</th><th scope="col">Event</th></tr></thead><tbody id="log"></tbody></table></div>
 <div class="legend">
 <p><b>Reading the paper.</b> Each pen draws the length of one node's log. A slanted line is a message on its way. A bar across the lane is a crash, and the pen lifts until the node starts again at the open circle. The thick base line is a leader.</p>
-<p>The Lean 4 reference engine made these recordings when this page was built. The Blood engine does not run Raft yet.</p>
+<p>The Lean 4 reference engine made these recordings when this page was built. The Blood native and WebAssembly engines produce the same event logs byte for byte.</p>
 <p class="mono quiet" id="proof"></p>
 </div>
 </div>
@@ -68,19 +68,20 @@
 </section>
 
 <section class="state" aria-labelledby="state-title">
-<h2 id="state-title">Where the recording stops</h2>
+<h2 id="state-title">Where the project stands</h2>
+<p>Measured on {{bench_runner}} at commit <code>{{bench_commit}}</code> (Blood {{bench_toolchain}}): 3-node Raft runs at {{bench_raft3_default_eps}} events/s native and {{bench_wasm_raft3_default_eps}} events/s in WebAssembly, Vein runs at {{bench_vein1_storm_eps}} events/s native, and the freestanding WebAssembly module is {{bench_wasm_gzip_kib}} KiB gzipped. <a href="benchmarks/index.html">Full benchmark table</a>.</p>
 <div class="columns">
 <div><h3>Works today</h3><ul>
-<li>The simulator in Blood, with the <code>echo</code> protocol and a command line</li>
-<li>The executable Lean model: engine, disk, monitors and three protocols</li>
-<li>Planted bugs that the monitors find, as above</li>
-<li>Proofs for the disk, for Vein, and for elections and logs in Raft</li>
+<li>The simulator in Blood with <code>echo</code>, <code>raft</code>, and <code>vein</code>, plus a freestanding WebAssembly build</li>
+<li>256 shared runs matching Lean 4, Blood native, and Blood WebAssembly byte for byte</li>
+<li>A four-phase trace shrinker that reduces planted Raft failures in {{bench_shrink_vote_ms}} to {{bench_shrink_fsync_ms}} ms</li>
+<li>Proofs in the Lean model for the disk, Vein, Raft election safety, and Raft log matching</li>
 </ul></div>
 <div><h3>Comes next</h3><ul>
-<li>Raft and Vein in Blood, compared with the model record by record</li>
-<li>Shrinking a failing run to its smallest cause</li>
-<li>This recorder, with any seed you like</li>
+<li>Interactive WebAssembly visualizer on <a href="play/index.html">/play/</a> for any seed with shareable URLs</li>
+<li>Interactive benchmark charts and history on <a href="benchmarks/index.html">/benchmarks/</a></li>
+<li>Protocol author guide and v0.1.0 release</li>
 </ul></div>
 </div>
-<p><a class="button main" href="docs/start.html">Run the model yourself</a> <a class="button" href="docs/status.html">Full status</a></p>
+<p><a class="button main" href="docs/start.html">Run the model yourself</a> <a class="button" href="play/index.html">Open play</a> <a class="button" href="benchmarks/index.html">Benchmarks</a> <a class="button" href="docs/status.html">Full status</a></p>
 </section>

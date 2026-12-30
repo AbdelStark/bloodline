@@ -3,7 +3,7 @@
 bloodline tests distributed protocols in a simulator. The simulator decides every delay, lost message, crash and torn write, and it takes all of its decisions from one seed. The same seed gives the same run, always.
 
 > [!WARNING]
-> bloodline is pre-alpha. The simulator runs in Blood and as an executable model in Lean 4. Raft and Vein run only in the model so far. [Status](status.md) has the details.
+> bloodline is pre-alpha. It is a development and testing tool. Do not use it in production clusters or to protect real data or keys. [Status](status.md) has the details.
 
 ## Why a simulator
 
@@ -15,7 +15,7 @@ Distributed systems fail on rare combinations: a slow disk, then a crash, then a
 2. **Crash paths are checked.** A power cut is a failure of the operation that it interrupts. If a write batch is open at that point, code that does not say what happens to it does not compile.
 3. **The simulator has a reference.** An executable Lean model defines the event log, and the theorems are about that model.
 
-The first two describe the Blood engine and wait for it. The third is there now.
+All three hold today in the Blood simulator and the Lean 4 reference model.
 
 ## Where to go
 
