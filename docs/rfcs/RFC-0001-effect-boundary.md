@@ -163,7 +163,7 @@ They never raise `Crash`. A host I/O error stops the smoke run and is reported b
 | Failure | Response |
 |---|---|
 | Protocol sends to itself or sends an oversized payload | `requires_violation` trap: a bug in the protocol |
-| Protocol calls `Net` or `Disk` inside `on_crash` | Cannot compile: `on_crash` has no `fails { Crash }`, so the failure is unhandled |
+| Protocol calls `Net` or `Disk` inside `on_crash` | Refused as `unhandled_failure`, since `on_crash` has no `fails { Crash }`. If the protocol catches the failure instead, INV-DEAD applies: the call has no effect. |
 | Protocol catches `Crash` and carries on | INV-DEAD: no effect; the engine crashes the node anyway |
 | Handler does not return | Not detected in-process. The CI job timeout applies. |
 
