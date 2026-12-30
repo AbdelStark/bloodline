@@ -26,5 +26,6 @@ theorem package_builds : True := trivial
 #print axioms Bloodline.Proofs.Raft.election_safety
 #print axioms Bloodline.Proofs.Raft.election_safety_history
 #print axioms Bloodline.Proofs.Raft.log_matching
+#print axioms Bloodline.Proofs.Raft.voteAmnesia_yields_two_leaders
 
 end Bloodline.Audit
