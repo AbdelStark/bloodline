@@ -16,7 +16,7 @@ See [docs/spec/09-release-and-versioning.md](docs/spec/09-release-and-versioning
 
 ## Change isolation
 
-Per [RFC-0012](docs/rfcs/RFC-0012-conformance-and-change-isolation.md#change-isolation), oracle paths (`spec/**`, `conformance/golden.tsv`, `conformance/seeds.tsv`, `conformance/fixtures/**`, `docs/rfcs/**`) and implementation paths (`core/**`, `examples/**`, `wasm/**`) must not be modified in the same pull request unless a maintainer applies the `spec-change` label and the pull request description states which RFC sentence changed.
+Per [RFC-0012](docs/rfcs/RFC-0012-conformance-and-change-isolation.md#change-isolation), oracle paths (`spec/**`, `conformance/golden.tsv`, `conformance/seeds.tsv`, `conformance/fixtures/**`, `docs/rfcs/**`) and implementation paths (`core/**`, `examples/**`, `wasm/**`) must not be modified in the same pull request unless a maintainer applies the `spec-change` label and the pull request description states which RFC sentence changed. The `gates` CI job enforces this automatically via `conformance/isolation.mjs` on pull requests (including label updates).
 
 ## Error handling rules
 
