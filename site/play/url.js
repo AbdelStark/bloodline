@@ -5,6 +5,8 @@ import { CONFIG_BYTES, decodeConfig, encodeConfig } from './config.js'
 
 export const U64_MAX = 18446744073709551615n
 export const CHAOS_B64URL_LENGTH = 107
+export const MAX_LINK_LENGTH = 2048
+const ALLOWED_PARAMS = new Set(['seed', 'chaos', 't'])
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 const B64_DECODE = new Int16Array(128).fill(-1)
@@ -153,9 +155,25 @@ function extractParams(input) {
   if (typeof input !== 'string') {
     throw new LinkError('MissingSeed', 'link input must be a string or URLSearchParams')
   }
+  if (input.length > MAX_LINK_LENGTH) {
+    throw new LinkError('LinkTooLong', `link exceeds maximum length of ${MAX_LINK_LENGTH} characters`, {
+      got: input.length,
+    })
+  }
+  if (/[\x00-\x1f\x7f]/.test(input)) {
+    throw new LinkError('InvalidControlChar', 'link contains disallowed control characters')
+  }
   const trimmed = input.trim()
   if (trimmed.includes('://')) {
-    const url = new URL(trimmed)
+    let url
+    try {
+      url = new URL(trimmed)
+    } catch {
+      throw new LinkError('InvalidUrl', 'malformed URL')
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new LinkError('InvalidUrl', `disallowed URL scheme: ${url.protocol}`)
+    }
     if (url.search && url.search.length > 1) return url.searchParams
     if (url.hash && url.hash.length > 1) return new URLSearchParams(url.hash.slice(1))
     return new URLSearchParams()
@@ -168,6 +186,12 @@ function extractParams(input) {
 
 export function parseShareLink(input) {
   const params = extractParams(input)
+  for (const key of params.keys()) {
+    if (!ALLOWED_PARAMS.has(key)) {
+      throw new LinkError('UnknownParam', `unexpected link parameter: ${JSON.stringify(key)}`, { key })
+    }
+  }
+
   const allSeeds = params.getAll('seed')
   if (allSeeds.length === 0) {
     throw new LinkError('MissingSeed', 'missing required seed parameter')
@@ -187,8 +211,12 @@ export function parseShareLink(input) {
   const { config, bytes: configBytes } = decodeChaos(allChaos[0])
 
   let cursor = null
-  const rawCursor = params.get('t')
-  if (rawCursor !== null) {
+  const allCursors = params.getAll('t')
+  if (allCursors.length > 1) {
+    throw new LinkError('InvalidCursor', 'duplicate cursor parameter t')
+  }
+  if (allCursors.length === 1) {
+    const rawCursor = allCursors[0]
     if (!/^[0-9]+$/.test(rawCursor)) {
       throw new LinkError('InvalidCursor', `invalid cursor parameter t: ${JSON.stringify(rawCursor)}`, { value: rawCursor })
     }
