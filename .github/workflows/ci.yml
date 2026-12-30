@@ -78,8 +78,14 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
       - name: Run repository script tests
         run: node --test 'scripts/*.test.mjs'
+
+      - name: Compile Blood code samples in developer guides
+        run: node scripts/check-guide-samples.mjs
 
       - name: Check documentation links and anchors
         run: node scripts/check-links.mjs
