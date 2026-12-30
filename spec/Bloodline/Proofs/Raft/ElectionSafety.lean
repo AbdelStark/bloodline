@@ -403,7 +403,7 @@ private theorem handleOut_send_voteReply_true (cfg : Params) (s : NodeState) (no
               exact absurd hmem (not_mem_ite_buildAppendEntries _ _ _ _ _)
 
 /-- `applyCommitted` preserves `role` and `votes`. -/
-private theorem applyCommitted_role_votes (s : NodeState) (isLeader : Bool) :
+theorem applyCommitted_role_votes (s : NodeState) (isLeader : Bool) :
     (applyCommitted s isLeader).1.role = s.role
       ∧ (applyCommitted s isLeader).1.votes = s.votes := by
   unfold applyCommitted
@@ -428,7 +428,7 @@ private theorem applyCommitted_role_votes (s : NodeState) (isLeader : Bool) :
     (b) it accepted a granted `VoteReply` from `fromNode` (`inp = .msg fromNode (.voteReply s.term true)`,
         `s.role = .candidate`, `out.state.term = s.term`, `out.state.votes = setBit8 s.votes fromNode`), or
     (c) `s` was already a `.candidate` with the same `term` and `votes`. -/
-private theorem handleOut_candidate_votes (cfg : Params) (s : NodeState) (now : UInt64)
+theorem handleOut_candidate_votes (cfg : Params) (s : NodeState) (now : UInt64)
     (rand : Nat → Nat) (inp : Input)
     (hnb : ∀ recs, inp ≠ .boot recs)
     (hcand : (handleOut cfg s now rand inp).state.role = .candidate) :
@@ -553,7 +553,7 @@ private theorem handleOut_candidate_votes (cfg : Params) (s : NodeState) (now : 
     (a) `s` was already a `.leader` in the same term, or
     (b) `inp = .msg fromNode (.voteReply s.term true)` with `s.role = .candidate`,
         `out.state.term = s.term`, and `popcount8 (setBit8 s.votes fromNode) ≥ majority cfg.nodes`. -/
-private theorem handleOut_leader_origin (cfg : Params) (s : NodeState) (now : UInt64)
+theorem handleOut_leader_origin (cfg : Params) (s : NodeState) (now : UInt64)
     (rand : Nat → Nat) (inp : Input)
     (hnb : ∀ recs, inp ≠ .boot recs)
     (hlead : (handleOut cfg s now rand inp).state.role = .leader) :
