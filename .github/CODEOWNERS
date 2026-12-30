@@ -1,0 +1,6 @@
+# Oracle paths (RFC-0012 change isolation)
+/spec/ @AbdelStark
+/conformance/golden.tsv @AbdelStark
+/conformance/seeds.tsv @AbdelStark
+/conformance/fixtures/ @AbdelStark
+/docs/rfcs/ @AbdelStark
