@@ -1,0 +1,117 @@
+namespace bloodline_cli
+
+/// Top-level CLI action parsed from argv (excluding argv[0]).
+@derive(Eq, Show)
+pub enum TopAction {
+    Version,
+    Help { topic: str },
+    Command { name: str, rest: Vec<str> },
+}
+
+/// Version line printed by `bloodline --version`.
+pub fn version_text() -> str {
+    "bloodline ${ENGINE_VERSION}\n"
+}
+
+/// Usage and option summary matching RFC-0013.
+pub fn help_text(topic: str) -> str {
+    let cfg = config_help_block()
+    if topic == "run" {
+        return "Usage: bloodline run [CONFIG] [--seeds START:COUNT] [--workers N] [--keep-going] [--json]\n\n${cfg}"
+    }
+    if topic == "replay" {
+        return "Usage: bloodline replay ([CONFIG] --seed U64 | --plan FILE) [--log FILE] [--print [FROM:COUNT]] [--json]\n\n${cfg}"
+    }
+    if topic == "shrink" {
+        return "Usage: bloodline shrink [CONFIG] --seed U64 [--max-runs N] [--out FILE] [--json]\n\n${cfg}"
+    }
+    "Usage:\n  bloodline run    [CONFIG] [--seeds START:COUNT] [--workers N] [--keep-going] [--json]\n  bloodline replay ([CONFIG] --seed U64 | --plan FILE) [--log FILE] [--print [FROM:COUNT]] [--json]\n  bloodline shrink [CONFIG] --seed U64 [--max-runs N] [--out FILE] [--json]\n  bloodline --version\n  bloodline --help\n\n${cfg}\nExit codes:\n  0   Completed, no violation\n  2   Invalid arguments, config or plan file\n  3   File I/O error\n  10  Violation found (run, replay) or shrunk successfully (shrink)\n  11  Nondeterminism or plan hash mismatch\n  12  shrink was given a seed that does not fail\n"
+}
+
+priv fn config_help_block() -> str {
+    "CONFIG:\n  --protocol raft|vein|echo   default raft\n  --nodes N                   default 3 for raft and echo, 1 for vein\n  --bug NAME                  vote-amnesia | ack-before-fsync | issue-before-sync\n  --profile NAME              calm | default | storm (default: default)\n  --set FIELD=VALUE           override one RFC-0006 config field; repeatable\n  --chaos BASE64URL           full config from a share link; excludes options above\n"
+}
+
+priv fn is_subcommand(s: str) -> bool {
+    s == "run" || s == "replay" || s == "shrink"
+}
+
+/// Parse top-level arguments (excluding argv[0]).
+pub fn parse_top_level(args: [str]) -> TopAction fails { CliError } {
+    if args.len() == 0u64 {
+        fail CliError.InvalidArgs {
+            message: "missing command (expected: run, replay, shrink, --version, or --help)",
+        }
+    }
+    let first = args[0].clone()
+    if first == "--version" || first == "-V" {
+        if args.len() > 1u64 {
+            let extra = args[1].clone()
+            fail CliError.InvalidArgs {
+                message: "unexpected argument '${extra}' after ${first}",
+            }
+        }
+        return TopAction.Version
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        if args.len() == 1u64 {
+            return TopAction.Help { topic: "" }
+        }
+        let sub = args[1].clone()
+        if args.len() == 2u64 && is_subcommand(sub) {
+            return TopAction.Help { topic: move sub }
+        }
+        fail CliError.InvalidArgs {
+            message: "unknown help topic '${sub}'",
+        }
+    }
+    if is_subcommand(first) {
+        let rest = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--help" || args[i] == "-h" {
+                return TopAction.Help { topic: move first }
+            }
+            rest.push(args[i].clone())
+            i += 1u64
+        }
+        return TopAction.Command { name: move first, rest }
+    }
+    if first.len() > 0u64 && first.byte(0u64) == 45u8 {
+        fail CliError.InvalidArgs {
+            message: "unknown option '${first}' (run 'bloodline --help' for usage)",
+        }
+    }
+    fail CliError.InvalidArgs {
+        message: "unknown command '${first}' (expected: run, replay, or shrink)",
+    }
+}
+
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    match parse_top_level(args)? {
+        .Version => {
+            write_stdout(version_text())?
+            EXIT_OK
+        },
+        .Help { topic } => {
+            write_stdout(help_text(topic))?
+            EXIT_OK
+        },
+        .Command { name, rest } => {
+            // Validate any CONFIG flags up front; subcommand implementations land in #41, #46, #57.
+            let _cfg = parse_config_args(rest)?
+            fail CliError.InvalidArgs {
+                message: "command '${name}' is not implemented yet",
+            }
+        },
+    }
+}
+
+/// Binary entry point for `bloodline`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    match try dispatch(args) {
+        .Ok(code) => code,
+        .Err(err) => report_error(err),
+    }
+}

@@ -1,5 +1,7 @@
 Package {
     name: "bloodline_cli"
+    version: "0.1.0"
+    entry: "bloodline_cli.main"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "bloodline", caps: [] }

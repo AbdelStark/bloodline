@@ -1,0 +1,135 @@
+namespace bloodline_cli
+
+/// Engine version string matching `core/package.blood` (RFC-0013, RFC-0016).
+pub const ENGINE_VERSION: str = "0.1.0"
+
+/// Pure color-policy check: honour non-empty `NO_COLOR` (https://no-color.org),
+/// otherwise enable color only when stderr is a terminal.
+pub fn color_enabled_with(no_color: Option<str>, stderr_is_tty: bool) -> bool {
+    match no_color {
+        .Some(v) => if v.len() > 0u64 { false } else { stderr_is_tty },
+        .None => stderr_is_tty,
+    }
+}
+
+/// Check whether stderr color output should be enabled in the current environment.
+pub fn color_enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let no_color = std.sys.Env.var("NO_COLOR")
+    let tty = std.sys.Stdio.is_tty(2i32)
+    color_enabled_with(no_color, tty)
+}
+
+/// Write `text` to standard output (results only, per RFC-0013).
+pub fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    let bytes = std.bytes.of_str(text)
+    match try std.sys.Stdio.write_out(bytes) {
+        .Ok(_) => {},
+        .Err(err) => fail CliError.Io {
+            path: "stdout",
+            cause: std.sys.IoKind.message(err.kind),
+        },
+    }
+}
+
+/// Write `text` to standard error (errors and terminal progress only, per RFC-0013).
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    match try std.sys.Stdio.write_err_bytes(bytes) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Format an error line for stderr, honouring `use_color`.
+pub fn format_error_line(err: CliError, use_color: bool) -> str {
+    let body = CliError.format(err)
+    if use_color {
+        "\x1b[31merror:\x1b[0m ${body}\n"
+    } else {
+        "error: ${body}\n"
+    }
+}
+
+/// Report `err` to stderr (honouring `NO_COLOR`) and return its RFC-0013 exit code.
+pub fn report_error(err: CliError) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let use_color = color_enabled()
+    write_stderr(format_error_line(err, use_color))
+    CliError.exit_code(err)
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = Vec.new<u8>()
+    let i = start
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+/// Derive a sibling temporary file path in the same directory as `target`
+/// so renaming it onto `target` is atomic on the same filesystem.
+priv fn atomic_temp_path(target: str) -> str {
+    let last_sep = Option.None<u64>
+    let i: u64 = 0u64
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = Option.Some(i)
+        }
+        i += 1u64
+    }
+    match last_sep {
+        .Some(pos) => {
+            let dir = slice_str(target, 0u64, pos + 1u64)
+            let leaf = slice_str(target, pos + 1u64, target.len())
+            "${dir}.${leaf}.bloodline.tmp"
+        },
+        .None => ".${target}.bloodline.tmp",
+    }
+}
+
+priv fn cleanup_temp(tmp: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(tmp) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Write `bytes` to `path` via a temporary file in the target directory followed by atomic rename.
+/// On failure, removes the temporary file (best-effort) and raises `CliError.Io` (exit 3).
+priv fn write_file_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
+    if path.len() == 0u64 {
+        fail CliError.Io { path: "", cause: "output path is empty" }
+    }
+    let tmp = atomic_temp_path(path)
+    let buf = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        buf.push(bytes[i])
+        i += 1u64
+    }
+    match try std.sys.Fs.write(tmp, buf) {
+        .Ok(_) => {},
+        .Err(err) => {
+            cleanup_temp(tmp)
+            fail CliError.Io {
+                path: path.clone(),
+                cause: std.sys.IoKind.message(err.kind),
+            }
+        },
+    }
+    match try std.sys.Fs.rename(tmp, path) {
+        .Ok(_) => {},
+        .Err(err) => {
+            cleanup_temp(tmp)
+            fail CliError.Io {
+                path: path.clone(),
+                cause: std.sys.IoKind.message(err.kind),
+            }
+        },
+    }
+}

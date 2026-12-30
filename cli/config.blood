@@ -1,0 +1,442 @@
+namespace bloodline_cli
+
+/// Mutable accumulator for the RFC-0013 CONFIG option group.
+pub struct ConfigBuilder {
+    has_protocol: bool,
+    protocol: bloodline.ProtocolKind,
+    has_nodes: bool,
+    nodes_raw: str,
+    has_bug: bool,
+    bug_name: str,
+    has_profile: bool,
+    profile: bloodline.Profile,
+    set_fields: Vec<str>,
+    set_values: Vec<str>,
+    has_chaos: bool,
+    chaos: str,
+}
+
+/// Create a default `ConfigBuilder` (`--protocol raft --profile default`).
+pub fn ConfigBuilder.new() -> ConfigBuilder {
+    ConfigBuilder {
+        has_protocol: false,
+        protocol: bloodline.ProtocolKind.Raft,
+        has_nodes: false,
+        nodes_raw: "",
+        has_bug: false,
+        bug_name: "",
+        has_profile: false,
+        profile: bloodline.Profile.Default,
+        set_fields: Vec.new<str>(),
+        set_values: Vec.new<str>(),
+        has_chaos: false,
+        chaos: "",
+    }
+}
+
+/// Strict unsigned 64-bit decimal parser (ASCII digits only, rejects empty and overflow).
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 {
+        return Option.None<u64>
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None<u64>
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - digit) / 10u64 {
+            return Option.None<u64>
+        }
+        acc = acc * 10u64 + digit
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    let out = Vec.new<u8>()
+    let i = start
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == target {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None<u64>
+}
+
+priv fn split_opt_eq(tok: str) -> (str, Option<str>) {
+    match find_byte(tok, 61u8) {
+        .Some(eq_pos) => (
+            str_slice(tok, 0u64, eq_pos),
+            Option.Some(str_slice(tok, eq_pos + 1u64, tok.len())),
+        ),
+        .None => (tok.clone(), Option.None<str>),
+    }
+}
+
+priv fn take_opt_value(flag: str, move inline_val: Option<str>, args: [str], idx: u64) -> (str, u64) fails { CliError } {
+    match move inline_val {
+        .Some(v) => (move v, idx + 1u64),
+        .None => {
+            if idx + 1u64 >= args.len() {
+                fail CliError.InvalidArgs {
+                    message: "option '${flag}' requires a value",
+                }
+            }
+            (args[idx + 1u64].clone(), idx + 2u64)
+        },
+    }
+}
+
+priv fn parse_protocol_name(raw: str) -> bloodline.ProtocolKind fails { CliError } {
+    if raw == "raft" {
+        return bloodline.ProtocolKind.Raft
+    }
+    if raw == "vein" {
+        return bloodline.ProtocolKind.Vein
+    }
+    if raw == "echo" {
+        return bloodline.ProtocolKind.Echo
+    }
+    fail CliError.InvalidArgs {
+        message: "unknown protocol '${raw}' (expected: raft, vein, or echo)",
+    }
+}
+
+priv fn parse_profile_name(raw: str) -> bloodline.Profile fails { CliError } {
+    if raw == "calm" {
+        return bloodline.Profile.Calm
+    }
+    if raw == "default" {
+        return bloodline.Profile.Default
+    }
+    if raw == "storm" {
+        return bloodline.Profile.Storm
+    }
+    fail CliError.InvalidArgs {
+        message: "unknown profile '${raw}' (expected: calm, default, or storm)",
+    }
+}
+
+priv fn parse_bug_code(protocol: u8, name: str) -> u8 fails { CliError } {
+    if name == "vote-amnesia" {
+        if protocol != 1u8 {
+            fail CliError.InvalidConfig {
+                message: "bug 'vote-amnesia' is only valid for protocol 'raft'",
+            }
+        }
+        return 1u8
+    }
+    if name == "ack-before-fsync" {
+        if protocol != 1u8 {
+            fail CliError.InvalidConfig {
+                message: "bug 'ack-before-fsync' is only valid for protocol 'raft'",
+            }
+        }
+        return 2u8
+    }
+    if name == "issue-before-sync" {
+        if protocol != 2u8 {
+            fail CliError.InvalidConfig {
+                message: "bug 'issue-before-sync' is only valid for protocol 'vein'",
+            }
+        }
+        return 1u8
+    }
+    fail CliError.InvalidArgs {
+        message: "unknown bug '${name}' (expected: vote-amnesia, ack-before-fsync, or issue-before-sync)",
+    }
+}
+
+/// If `args[idx]` is a CONFIG option (`--protocol`, `--nodes`, `--bug`, `--profile`, `--set`, `--chaos`),
+/// consume it (plus its value) into `b` and return `Some(next_idx)`. Otherwise return `None`.
+pub fn ConfigBuilder.try_consume(mut b: ConfigBuilder, args: [str], idx: u64) -> Option<u64> fails { CliError } {
+    let tok = args[idx].clone()
+    let (flag, inline_val) = split_opt_eq(tok)
+    if flag == "--protocol" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        b.protocol = parse_protocol_name(val)?
+        b.has_protocol = true
+        return Option.Some(next)
+    }
+    if flag == "--nodes" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        b.nodes_raw = move val
+        b.has_nodes = true
+        return Option.Some(next)
+    }
+    if flag == "--bug" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        b.bug_name = move val
+        b.has_bug = true
+        return Option.Some(next)
+    }
+    if flag == "--profile" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        b.profile = parse_profile_name(val)?
+        b.has_profile = true
+        return Option.Some(next)
+    }
+    if flag == "--set" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        let .Some(eq_pos) = find_byte(val, 61u8) else {
+            fail CliError.InvalidArgs {
+                message: "invalid --set argument '${val}' (expected FIELD=VALUE)",
+            }
+        }
+        let field = str_slice(val, 0u64, eq_pos)
+        let fval = str_slice(val, eq_pos + 1u64, val.len())
+        if field.len() == 0u64 || fval.len() == 0u64 {
+            fail CliError.InvalidArgs {
+                message: "invalid --set argument '${val}' (expected non-empty FIELD=VALUE)",
+            }
+        }
+        b.set_fields.push(move field)
+        b.set_values.push(move fval)
+        return Option.Some(next)
+    }
+    if flag == "--chaos" {
+        let (val, next) = take_opt_value(flag, move inline_val, args, idx)?
+        b.chaos = move val
+        b.has_chaos = true
+        return Option.Some(next)
+    }
+    Option.None<u64>
+}
+
+priv fn parse_u32_field(field: str, raw: str, lo: u32, hi: u32) -> u32 fails { CliError } {
+    let .Some(v) = parse_u64_strict(raw) else {
+        fail CliError.InvalidConfig {
+            message: "field '${field}' value '${raw}' is not a valid unsigned integer (allowed: ${lo}..=${hi})",
+        }
+    }
+    if v < lo.to_u64() || v > hi.to_u64() {
+        fail CliError.InvalidConfig {
+            message: "field '${field}' value ${v} is out of range (allowed: ${lo}..=${hi})",
+        }
+    }
+    v.to_u32()
+}
+
+priv fn parse_nodes_value(protocol: u8, raw: str) -> u8 fails { CliError } {
+    let bounds = if protocol == 1u8 { "3 or 5" } else { "1..=8" }
+    let .Some(v) = parse_u64_strict(raw) else {
+        fail CliError.InvalidConfig {
+            message: "field 'nodes' value '${raw}' is not a valid unsigned integer (allowed: ${bounds})",
+        }
+    }
+    if protocol == 1u8 {
+        if v != 3u64 && v != 5u64 {
+            fail CliError.InvalidConfig {
+                message: "field 'nodes' value ${v} is out of range (allowed for raft: 3 or 5)",
+            }
+        }
+    } else if v < 1u64 || v > 8u64 {
+        fail CliError.InvalidConfig {
+            message: "field 'nodes' value ${v} is out of range (allowed: 1..=8)",
+        }
+    }
+    v.to_u8()
+}
+
+priv fn apply_set_field(mut cfg: bloodline.Config, field: str, raw: str) fails { CliError } {
+    if field == "nodes" {
+        cfg.nodes = parse_nodes_value(cfg.protocol, raw)?
+        return
+    }
+    if field == "max_events" {
+        cfg.max_events = parse_u32_field(field, raw, 1u32, 10_000_000u32)?
+        return
+    }
+    if field == "epoch_us" {
+        cfg.epoch_us = parse_u32_field(field, raw, 1_000u32, 60_000_000u32)?
+        return
+    }
+    if field == "latency_min_us" {
+        cfg.latency_min_us = parse_u32_field(field, raw, 1u32, 10_000_000u32)?
+        return
+    }
+    if field == "latency_max_us" {
+        cfg.latency_max_us = parse_u32_field(field, raw, 1u32, 10_000_000u32)?
+        return
+    }
+    if field == "drop_ppm" {
+        cfg.drop_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "dup_ppm" {
+        cfg.dup_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "reorder_ppm" {
+        cfg.reorder_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "reorder_window_us" {
+        cfg.reorder_window_us = parse_u32_field(field, raw, 1u32, 60_000_000u32)?
+        return
+    }
+    if field == "partition_ppm" {
+        cfg.partition_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "partition_asym_ppm" {
+        cfg.partition_asym_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "crash_ppm" {
+        cfg.crash_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "downtime_max_us" {
+        cfg.downtime_max_us = parse_u32_field(field, raw, 1u32, 60_000_000u32)?
+        return
+    }
+    if field == "clock_drift_ppm" {
+        cfg.clock_drift_ppm = parse_u32_field(field, raw, 0u32, 100_000u32)?
+        return
+    }
+    if field == "clock_jump_ppm" {
+        cfg.clock_jump_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "clock_jump_max_us" {
+        cfg.clock_jump_max_us = parse_u32_field(field, raw, 1u32, 60_000_000u32)?
+        return
+    }
+    if field == "disk_lose_ppm" {
+        cfg.disk_lose_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "disk_tear_ppm" {
+        cfg.disk_tear_ppm = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        return
+    }
+    if field == "rollback_ppm" {
+        let v = parse_u32_field(field, raw, 0u32, 1_000_000u32)?
+        if cfg.protocol == 1u8 && v != 0u32 {
+            fail CliError.InvalidConfig {
+                message: "field 'rollback_ppm' value ${v} is out of range (allowed for raft: 0)",
+            }
+        }
+        cfg.rollback_ppm = v
+        return
+    }
+    if field == "client_interval_us" {
+        let .Some(v) = parse_u64_strict(raw) else {
+            fail CliError.InvalidConfig {
+                message: "field 'client_interval_us' value '${raw}' is not a valid unsigned integer (allowed: 0 or 100..=60000000)",
+            }
+        }
+        if v != 0u64 && (v < 100u64 || v > 60_000_000u64) {
+            fail CliError.InvalidConfig {
+                message: "field 'client_interval_us' value ${v} is out of range (allowed: 0 or 100..=60000000)",
+            }
+        }
+        cfg.client_interval_us = v.to_u32()
+        return
+    }
+    fail CliError.InvalidConfig {
+        message: "unknown config field '${field}' (see RFC-0006 for valid field names)",
+    }
+}
+
+/// Finalize and validate a `Config` from accumulated CONFIG flags.
+pub fn ConfigBuilder.build(b: ConfigBuilder) -> bloodline.Config fails { CliError } {
+    if b.has_chaos {
+        if b.has_protocol {
+            fail CliError.InvalidArgs {
+                message: "--chaos cannot be combined with --protocol",
+            }
+        }
+        if b.has_nodes {
+            fail CliError.InvalidArgs {
+                message: "--chaos cannot be combined with --nodes",
+            }
+        }
+        if b.has_bug {
+            fail CliError.InvalidArgs {
+                message: "--chaos cannot be combined with --bug",
+            }
+        }
+        if b.has_profile {
+            fail CliError.InvalidArgs {
+                message: "--chaos cannot be combined with --profile",
+            }
+        }
+        if b.set_fields.len() > 0u64 {
+            fail CliError.InvalidArgs {
+                message: "--chaos cannot be combined with --set",
+            }
+        }
+        match try bloodline.Config.decode_base64url(b.chaos) {
+            .Ok(cfg) => return cfg,
+            .Err(err) => {
+                let proto = match bloodline.base64url_decode(b.chaos) {
+                    .Some(raw) => if raw.len() == 80u64 { raw[1] } else { 0u8 },
+                    .None => 0u8,
+                }
+                let detail = format_config_error(err, proto)
+                fail CliError.InvalidConfig {
+                    message: "invalid --chaos value: ${detail}",
+                }
+            },
+        }
+    }
+
+    let cfg = bloodline.Config.profile(b.protocol, b.profile)
+    if b.has_nodes {
+        cfg.nodes = parse_nodes_value(cfg.protocol, b.nodes_raw)?
+    }
+    if b.has_bug {
+        cfg.bug = parse_bug_code(cfg.protocol, b.bug_name)?
+    }
+    let i: u64 = 0u64
+    while i < b.set_fields.len() {
+        apply_set_field(mut cfg, b.set_fields[i], b.set_values[i])?
+        i += 1u64
+    }
+    match try bloodline.Config.validate(cfg) {
+        .Ok(_) => cfg,
+        .Err(err) => fail CliError.InvalidConfig {
+            message: format_config_error(err, cfg.protocol),
+        },
+    }
+}
+
+/// Parse an argument slice containing only CONFIG options into a validated `Config`.
+pub fn parse_config_args(args: [str]) -> bloodline.Config fails { CliError } {
+    let b = ConfigBuilder.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        match ConfigBuilder.try_consume(mut b, args, i)? {
+            .Some(next) => {
+                i = next
+            },
+            .None => {
+                let arg = args[i].clone()
+                fail CliError.InvalidArgs {
+                    message: "unexpected argument '${arg}'",
+                }
+            },
+        }
+    }
+    ConfigBuilder.build(b)?
+}
