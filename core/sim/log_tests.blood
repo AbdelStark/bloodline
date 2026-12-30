@@ -1,0 +1,143 @@
+namespace bloodline
+
+priv fn build_all_kinds_records() -> Vec<LogRecord> {
+    let recs = Vec.new<LogRecord>()
+    recs.push(rec_epoch(0u64, 0u64, 0u64))
+    recs.push(rec_boot(0u64, 0u8, 0u32))
+    recs.push(rec_crash(100u64, 1u8, true, 0u32))
+    recs.push(rec_send(200u64, 0u8, 1u8, 64u32, 1u64, 0x1111222233334444u64))
+    recs.push(rec_blocked(250u64, 0u8, 2u8, 2u64))
+    recs.push(rec_deliver(300u64, 1u8, 0u8, 64u32, 1u64, 0x1111222233334444u64))
+    recs.push(rec_discard(350u64, 2u8, 0u8, 3u64))
+    recs.push(rec_timer(400u64, 0u8, 0u8))
+    recs.push(rec_request(500u64, 0u8, 1u64, 9999u64))
+    recs.push(rec_write(600u64, 0u8, 0u8, 512u32, 0u64, 0x5555666677778888u64))
+    recs.push(rec_fsync(700u64, 0u8, 0u8, 512u64))
+    recs.push(rec_fault(800u64, 0u8, 1u8, 1u8, 72057594037927936u64, 0u64))
+    recs.push(rec_observe(900u64, 0u8, 1u8, 1u32, 0u64, 0u64))
+    recs.push(rec_violation(1000u64, 1u8, 1u8, 1u32, 0u64, 1u64))
+    recs.push(rec_disk_image(1000u64, 0u8, 0u8, 512u64, 0x9999aaaabbbbccccu64))
+    recs.push(rec_end(1000u64, EndReason.Violation, 10u64, 15u64))
+    recs
+}
+
+priv fn make_fixture_header() -> LogHeader {
+    LogHeader {
+        version: LOG_VERSION,
+        flags: 0u16,
+        seed: 42u64,
+        config: Config.profile(ProtocolKind.Raft, Profile.Default),
+    }
+}
+
+test "all-16-kinds fixture matches Lean trace hash 7b06c387cc2b4402 and round-trips" {
+    let recs = build_all_kinds_records()
+    let w = EventLogWriter.new(make_fixture_header(), true)
+    for r in recs {
+        EventLogWriter.push(mut w, r)
+    }
+
+    assert EventLogWriter.len(w) == 16u64
+    assert EventLogWriter.trace_hash_hex(w) == "7b06c387cc2b4402"
+
+    let raw = EventLogWriter.into_bytes(move w)
+    assert raw.len() == 96u64 + 16u64 * 32u64
+    assert hex64(fnv1a64(raw)) == "7b06c387cc2b4402"
+
+    match try decode_log(raw) {
+        .Ok(decoded) => {
+            assert decoded.header == make_fixture_header()
+            assert decoded.records.len() == 16u64
+            for i in 0u64..16u64 {
+                assert decoded.records[i] == recs[i]
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "OBS-LOG-3: trace hash is identical with keep_log true and false" {
+    let recs = build_all_kinds_records()
+    let w_on = EventLogWriter.new(make_fixture_header(), true)
+    let w_off = EventLogWriter.new(make_fixture_header(), false)
+
+    for r in recs {
+        EventLogWriter.push(mut w_on, r)
+        EventLogWriter.push(mut w_off, r)
+    }
+
+    assert EventLogWriter.trace_hash(w_on) == EventLogWriter.trace_hash(w_off)
+    assert EventLogWriter.trace_hash_hex(w_on) == "7b06c387cc2b4402"
+    assert EventLogWriter.len(w_on) == EventLogWriter.len(w_off)
+
+    let bytes_on = EventLogWriter.into_bytes(move w_on)
+    let bytes_off = EventLogWriter.into_bytes(move w_off)
+    assert bytes_on.len() == 608u64
+    assert bytes_off.len() == 0u64
+}
+
+test "decode_log rejects truncated, extended, bad header, unknown kind, and missing End" {
+    let recs = build_all_kinds_records()
+    let w = EventLogWriter.new(make_fixture_header(), true)
+    for r in recs {
+        EventLogWriter.push(mut w, r)
+    }
+    let valid = EventLogWriter.into_bytes(move w)
+
+    // Truncated by 1 byte
+    let trunc = Vec.new<u8>()
+    for i in 0u64..(valid.len() - 1u64) {
+        trunc.push(valid[i])
+    }
+    assert (try decode_log(trunc)) == Result.Err<EventLog, LogError>(LogError.Length { got: 607u64 })
+
+    // Extended by 1 byte
+    let ext = valid.clone()
+    ext.push(0u8)
+    assert (try decode_log(ext)) == Result.Err<EventLog, LogError>(LogError.Length { got: 609u64 })
+
+    // Bad magic
+    let bad_magic = valid.clone()
+    bad_magic[0] = 0x58u8
+    assert (try decode_log(bad_magic)) == Result.Err<EventLog, LogError>(LogError.BadMagic)
+
+    // Bad version
+    let bad_ver = valid.clone()
+    bad_ver[4] = 2u8
+    assert (try decode_log(bad_ver)) == Result.Err<EventLog, LogError>(LogError.BadVersion { got: 2u16 })
+
+    // Bad reserved flag bit
+    let bad_flags = valid.clone()
+    bad_flags[6] = 2u8
+    assert (try decode_log(bad_flags)) == Result.Err<EventLog, LogError>(LogError.BadFlags { got: 2u16 })
+
+    // Unknown record kind at index 3 (offset 96 + 3 * 32 + 8)
+    let bad_kind = valid.clone()
+    bad_kind[96u64 + 3u64 * 32u64 + 8u64] = 99u8
+    assert (try decode_log(bad_kind)) == Result.Err<EventLog, LogError>(LogError.UnknownKind { index: 3u64, got: 99u8 })
+
+    // Missing End record (header only, 0 records)
+    let hdr_only = Vec.new<u8>()
+    for i in 0u64..96u64 {
+        hdr_only.push(valid[i])
+    }
+    assert (try decode_log(hdr_only)) == Result.Err<EventLog, LogError>(LogError.MissingEnd)
+
+    // Non-End last record (drop final 32 bytes)
+    let no_end = Vec.new<u8>()
+    for i in 0u64..(valid.len() - 32u64) {
+        no_end.push(valid[i])
+    }
+    assert (try decode_log(no_end)) == Result.Err<EventLog, LogError>(LogError.MissingEnd)
+}
+
+test "format_record_line matches 05-observability text form without floats" {
+    let obs = rec_observe(1_204_113u64, 2u8, 1u8, 4u32, 0u64, 0u64)
+    assert format_record_line(913u64, obs) == "   913  1.204113s  n2  Observe    LeaderElected term=4"
+
+    let ep = rec_epoch(0u64, 0u64, 0u64)
+    assert format_record_line(0u64, ep) == "     0  0.000000s  --  Epoch      epoch=0 blocked=0"
+
+    let end_r = rec_end(1_000u64, EndReason.Violation, 10u64, 15u64)
+    assert format_record_line(15u64, end_r) == "    15  0.001000s  --  End        violation steps=10 records=15"
+}
