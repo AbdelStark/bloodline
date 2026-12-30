@@ -1,0 +1,366 @@
+namespace bloodline_examples
+
+test "Vein WAL record codec round-trips and rejects malformed bytes" {
+    let hw = VeinRecord.HighWater { hw: 42u64 }
+    assert decode_vein_record(encode_vein_record(hw)) == Option.Some(hw)
+
+    let ret = VeinRecord.Retired
+    assert decode_vein_record(encode_vein_record(ret)) == Option.Some(ret)
+
+    let empty: [u8; 0] = []
+    assert decode_vein_record(empty) is .None
+    let bad_tag: [u8; 1] = [9u8]
+    assert decode_vein_record(bad_tag) is .None
+    let short_hw: [u8; 5] = [1u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_vein_record(short_hw) is .None
+    let long_ret: [u8; 2] = [2u8, 0u8]
+    assert decode_vein_record(long_ret) is .None
+}
+
+test "Vein 7-row recovery table matches RFC-0010 including anchor rolled back by 1" {
+    // Row 1: no records, no records -> Provision (Stateful(0)).
+    assert classify_vein_recovery(VeinFileSummary.Empty, VeinFileSummary.Empty)
+        == VeinRecoveryAction.Provision
+
+    // Row 2: Retired in either -> EnterStateless (sticky).
+    assert classify_vein_recovery(VeinFileSummary.Retired, VeinFileSummary.HighWater { hw: 3u64 })
+        == VeinRecoveryAction.EnterStateless
+    assert classify_vein_recovery(VeinFileSummary.HighWater { hw: 3u64 }, VeinFileSummary.Retired)
+        == VeinRecoveryAction.EnterStateless
+    assert classify_vein_recovery(VeinFileSummary.Retired, VeinFileSummary.Empty)
+        == VeinRecoveryAction.EnterStateless
+    assert classify_vein_recovery(VeinFileSummary.Empty, VeinFileSummary.Retired)
+        == VeinRecoveryAction.EnterStateless
+
+    // Row 3: s == a -> EnterStateful(s).
+    assert classify_vein_recovery(
+        VeinFileSummary.HighWater { hw: 5u64 },
+        VeinFileSummary.HighWater { hw: 5u64 },
+    ) == VeinRecoveryAction.EnterStateful { next: 5u64 }
+
+    // Row 4: s == a + 1 -> EnterStateful(s) (crash between steps 2 and 3, or anchor rolled back by 1).
+    assert classify_vein_recovery(
+        VeinFileSummary.HighWater { hw: 6u64 },
+        VeinFileSummary.HighWater { hw: 5u64 },
+    ) == VeinRecoveryAction.EnterStateful { next: 6u64 }
+
+    // Row 5: s < a -> RetireAndStateless (state rolled back).
+    assert classify_vein_recovery(
+        VeinFileSummary.HighWater { hw: 4u64 },
+        VeinFileSummary.HighWater { hw: 5u64 },
+    ) == VeinRecoveryAction.RetireAndStateless
+
+    // Row 6: s > a + 1 -> RetireAndStateless (anchor rolled back by > 1).
+    assert classify_vein_recovery(
+        VeinFileSummary.HighWater { hw: 7u64 },
+        VeinFileSummary.HighWater { hw: 5u64 },
+    ) == VeinRecoveryAction.RetireAndStateless
+
+    // Row 7: one missing -> RetireAndStateless.
+    assert classify_vein_recovery(VeinFileSummary.HighWater { hw: 0u64 }, VeinFileSummary.Empty)
+        == VeinRecoveryAction.RetireAndStateless
+    assert classify_vein_recovery(VeinFileSummary.Empty, VeinFileSummary.HighWater { hw: 0u64 })
+        == VeinRecoveryAction.RetireAndStateless
+}
+
+/// Test-only disk layer supporting scripted pre-populated WAL images, crash injection at
+/// a chosen mutating operation `k`, and fragment fate (Keep, Lose, Tear) on the interrupted write.
+@derive(Copy, Eq, Show)
+priv enum ScriptedFate {
+    Keep,
+    Lose,
+    Tear,
+}
+
+priv struct ScriptedDiskState {
+    durable: [Vec<u8>; 2],
+    volatile: [Vec<u8>; 2],
+    op_count: u64,
+    crash_at: Option<u64>,
+    fate: ScriptedFate,
+    crashed: bool,
+}
+
+priv layer ScriptedDisk(
+    st: std.sync.Shared<std.sync.Mutex<ScriptedDiskState>>,
+): bloodline.Disk {
+    fn write(file: bloodline.FileId, offset: u64, bytes: [u8]) fails { bloodline.Crash } {
+        let f = file.to_u64()
+        let hit_crash = std.sync.Shared.with_mutex<ScriptedDiskState, bool>(st) { mut s =>
+            if s.crashed {
+                return true
+            }
+            let cur = s.op_count
+            s.op_count += 1u64
+            let trigger = match s.crash_at {
+                .Some(target) => cur == target,
+                .None => false,
+            }
+            if trigger {
+                s.crashed = true
+                // Apply fate to the interrupted write on volatile->durable before crash.
+                let buf = std.mem.replace(mut s.volatile[f], Vec.new<u8>())
+                let end = offset + bytes.len()
+                if end > buf.len() {
+                    buf.resize_u8(end, 0u8)
+                }
+                match s.fate {
+                    .Keep => {
+                        let i: u64 = 0u64
+                        while i < bytes.len() {
+                            buf[offset + i] = bytes[i]
+                            i += 1u64
+                        }
+                        s.durable[f] = buf.clone()
+                    },
+                    .Tear => {
+                        let half = bytes.len() / 2u64
+                        let i: u64 = 0u64
+                        while i < half {
+                            buf[offset + i] = bytes[i]
+                            i += 1u64
+                        }
+                        if half < bytes.len() {
+                            buf[offset + half] = bytes[half] ^ 0xFFu8
+                        }
+                        s.durable[f] = buf.clone()
+                    },
+                    .Lose => {},
+                }
+                s.volatile[f] = buf
+                return true
+            }
+            let buf = std.mem.replace(mut s.volatile[f], Vec.new<u8>())
+            let end = offset + bytes.len()
+            if end > buf.len() {
+                buf.resize_u8(end, 0u8)
+            }
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                buf[offset + i] = bytes[i]
+                i += 1u64
+            }
+            s.volatile[f] = buf
+            false
+        }
+        if hit_crash {
+            fail bloodline.Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn fsync(file: bloodline.FileId) fails { bloodline.Crash } {
+        let f = file.to_u64()
+        let hit_crash = std.sync.Shared.with_mutex<ScriptedDiskState, bool>(st) { mut s =>
+            if s.crashed {
+                return true
+            }
+            let cur = s.op_count
+            s.op_count += 1u64
+            let trigger = match s.crash_at {
+                .Some(target) => cur == target,
+                .None => false,
+            }
+            if trigger {
+                s.crashed = true
+                match s.fate {
+                    .Keep => {
+                        s.durable[f] = s.volatile[f].clone()
+                    },
+                    .Tear => {
+                        let v = s.volatile[f].clone()
+                        if v.len() > 0u64 {
+                            let mid = v.len() / 2u64
+                            v[mid] = v[mid] ^ 0xFFu8
+                        }
+                        s.durable[f] = v
+                    },
+                    .Lose => {},
+                }
+                return true
+            }
+            s.durable[f] = s.volatile[f].clone()
+            false
+        }
+        if hit_crash {
+            fail bloodline.Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn read(file: bloodline.FileId, offset: u64, len: u64) -> Vec<u8> {
+        let f = file.to_u64()
+        std.sync.Shared.with_mutex<ScriptedDiskState, Vec<u8>>(st) { s =>
+            let out = Vec.new<u8>()
+            let buf = s.volatile[f]
+            if offset >= buf.len() {
+                return out
+            }
+            let avail = buf.len() - offset
+            let take = if len < avail { len } else { avail }
+            let i: u64 = 0u64
+            while i < take {
+                out.push(buf[offset + i])
+                i += 1u64
+            }
+            out
+        }
+    }
+
+    fn size(file: bloodline.FileId) -> u64 {
+        let f = file.to_u64()
+        std.sync.Shared.with_mutex<ScriptedDiskState, u64>(st) { s =>
+            s.volatile[f].len()
+        }
+    }
+}
+
+priv fn scripted_disk_new() -> std.sync.Shared<std.sync.Mutex<ScriptedDiskState>> {
+    std.sync.Shared.new_mutex<ScriptedDiskState>(ScriptedDiskState {
+        durable: [Vec.new<u8>(), Vec.new<u8>()],
+        volatile: [Vec.new<u8>(), Vec.new<u8>()],
+        op_count: 0u64,
+        crash_at: Option.None<u64>,
+        fate: ScriptedFate.Lose,
+        crashed: false,
+    })
+}
+
+priv fn scripted_disk_reboot(
+    st: std.sync.Shared<std.sync.Mutex<ScriptedDiskState>>,
+    crash_at: Option<u64>,
+    fate: ScriptedFate,
+) {
+    std.sync.Shared.with_mutex<ScriptedDiskState, ()>(st) { mut s =>
+        s.volatile[0] = s.durable[0].clone()
+        s.volatile[1] = s.durable[1].clone()
+        s.op_count = 0u64
+        s.crash_at = crash_at
+        s.fate = fate
+        s.crashed = false
+    }
+}
+
+test "Vein ReferenceVein enforces capacity retirement and sticky stateless mode" {
+    let disk = scripted_disk_new()
+    defer std.sync.Shared.release_mutex<ScriptedDiskState>(move disk)
+
+    provide { ScriptedDisk(disk), ReferenceVein(VeinBug.None, 3u64) } {
+        match try Vein.open(bloodline.NodeId(0u8)) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert (match try Vein.next(bloodline.NodeId(0u8)) { .Ok(p) => p, .Err(_) => Permit.Stateless })
+            == Permit.Stateful { index: 0u64 }
+        assert (match try Vein.next(bloodline.NodeId(0u8)) { .Ok(p) => p, .Err(_) => Permit.Stateless })
+            == Permit.Stateful { index: 1u64 }
+        assert (match try Vein.next(bloodline.NodeId(0u8)) { .Ok(p) => p, .Err(_) => Permit.Stateless })
+            == Permit.Stateful { index: 2u64 }
+        // Capacity = 3 reached -> retires and returns Stateless.
+        assert (match try Vein.next(bloodline.NodeId(0u8)) { .Ok(p) => p, .Err(_) => Permit.Stateful { index: 99u64 } })
+            == Permit.Stateless
+        Vein.forget(bloodline.NodeId(0u8))
+    }
+
+    // Restart after retirement: must stay Stateless (sticky).
+    scripted_disk_reboot(disk, Option.None<u64>, ScriptedFate.Keep)
+    provide { ScriptedDisk(disk), ReferenceVein(VeinBug.None, 3u64) } {
+        match try Vein.open(bloodline.NodeId(0u8)) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert (match try Vein.next(bloodline.NodeId(0u8)) { .Ok(p) => p, .Err(_) => Permit.Stateful { index: 99u64 } })
+            == Permit.Stateless
+        Vein.forget(bloodline.NodeId(0u8))
+    }
+}
+
+test "Vein exhaustive crash at every op of open and next with every fate never reuses an index" {
+    let fates: [ScriptedFate; 3] = [ScriptedFate.Keep, ScriptedFate.Lose, ScriptedFate.Tear]
+    let reboots_checked: u64 = 0u64
+    let stateful_after_reboot: u64 = 0u64
+
+    // Crash at every op k in 0..16 during open() + first 3 next() calls, for all 3 fates.
+    let f_idx: u64 = 0u64
+    while f_idx < 3u64 {
+        let fate = fates[f_idx]
+        let crash_op: u64 = 0u64
+        while crash_op < 16u64 {
+            let disk = scripted_disk_new()
+            defer std.sync.Shared.release_mutex<ScriptedDiskState>(move disk)
+            scripted_disk_reboot(disk, Option.Some(crash_op), fate)
+
+            let issued_before = Vec.new<u64>()
+            provide { ScriptedDisk(disk), ReferenceVein(VeinBug.None, VEIN_DEFAULT_CAPACITY) } {
+                let open_ok = match try Vein.open(bloodline.NodeId(0u8)) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if open_ok {
+                    let step: u64 = 0u64
+                    while step < 3u64 {
+                        match try Vein.next(bloodline.NodeId(0u8)) {
+                            .Ok(p) => match p {
+                                .Stateful { index } => issued_before.push(index),
+                                .Stateless => {},
+                            },
+                            .Err(_) => break,
+                        }
+                        step += 1u64
+                    }
+                }
+                Vein.forget(bloodline.NodeId(0u8))
+            }
+
+            // Reboot cleanly with no further crashes and issue 3 more permits.
+            scripted_disk_reboot(disk, Option.None<u64>, ScriptedFate.Keep)
+            provide { ScriptedDisk(disk), ReferenceVein(VeinBug.None, VEIN_DEFAULT_CAPACITY) } {
+                match try Vein.open(bloodline.NodeId(0u8)) {
+                    .Ok(_) => {},
+                    .Err(_) => assert false,
+                }
+                let step: u64 = 0u64
+                while step < 3u64 {
+                    match try Vein.next(bloodline.NodeId(0u8)) {
+                        .Ok(p) => match p {
+                            .Stateful { index } => {
+                                // Assert strictly greater than every index issued before the crash!
+                                let k: u64 = 0u64
+                                while k < issued_before.len() {
+                                    assert index > issued_before[k]
+                                    k += 1u64
+                                }
+                                issued_before.push(index)
+                                stateful_after_reboot += 1u64
+                            },
+                            .Stateless => {},
+                        },
+                        .Err(_) => assert false,
+                    }
+                    step += 1u64
+                }
+                Vein.forget(bloodline.NodeId(0u8))
+            }
+
+            reboots_checked += 1u64
+            crash_op += 1u64
+        }
+        f_idx += 1u64
+    }
+    assert reboots_checked == 48u64
+    assert stateful_after_reboot > 0u64
+}
+
+test "VeinHarness + ReferenceVein matches Lean golden trace_hash on calm vein seed 1" {
+    let cfg = bloodline.Config.profile(.Vein, .Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 5_000u32
+    let res = provide {
+        bloodline.Sim,
+        ReferenceVein(VeinBug.None, VEIN_DEFAULT_CAPACITY),
+        VeinHarness(),
+        bloodline.Builtin(bloodline.MonitorSet.echo()),
+    } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, false)
+    }
+    assert res.violation is .None
+    assert bloodline.hex64(res.trace_hash) == "42d1851f59738be2"
+}

@@ -1,0 +1,323 @@
+namespace bloodline_examples
+
+/// Storage file index for Vein state copy (RFC-0010#storage, `Vein/Step.lean`).
+pub const VEIN_STATE_FILE: u8 = 0u8
+
+/// Storage file index for Vein anchor copy (RFC-0010#storage, `Vein/Step.lean`).
+pub const VEIN_ANCHOR_FILE: u8 = 1u8
+
+/// Default stateful signing capacity before retiring to stateless mode (`Vein/Step.lean`).
+pub const VEIN_DEFAULT_CAPACITY: u64 = 64u64
+
+/// Planted bug mode for VeinState (RFC-0010#bug-mode).
+@derive(Copy, Eq, Show)
+pub enum VeinBug {
+    None,
+    IssueBeforeSync,
+}
+
+/// Convert a wire bug code (`0..1`) into `VeinBug`.
+pub fn VeinBug.from_u8(code: u8) -> VeinBug {
+    if code == 1u8 {
+        VeinBug.IssueBeforeSync
+    } else {
+        VeinBug.None
+    }
+}
+
+/// Permit returned by `Vein.next` (RFC-0010#interface).
+@derive(Copy, Eq, Show)
+pub enum Permit {
+    Stateful { index: u64 },
+    Stateless,
+}
+
+/// WAL record payload stored in state (file 0) and anchor (file 1) (`Vein/Step.lean`).
+@derive(Copy, Eq, Show)
+pub enum VeinRecord {
+    HighWater { hw: u64 },
+    Retired,
+}
+
+/// Summary of one Vein WAL file after scanning its decoded records (`Vein/Step.lean`).
+@derive(Copy, Eq, Show)
+pub enum VeinFileSummary {
+    Empty,
+    HighWater { hw: u64 },
+    Retired,
+}
+
+/// Operational mode of a Vein signer (`Vein/Step.lean`).
+@derive(Copy, Eq, Show)
+pub enum VeinMode {
+    Stateful { next: u64 },
+    Stateless,
+}
+
+/// Full 7-row recovery classification (RFC-0010#recovery, `Vein/Step.lean`).
+@derive(Copy, Eq, Show)
+pub enum VeinRecoveryAction {
+    Provision,
+    EnterStateful { next: u64 },
+    EnterStateless,
+    RetireAndStateless,
+}
+
+/// Encode a `VeinRecord` to canonical little-endian bytes (`Vein/Step.lean:34`).
+pub fn encode_vein_record(rec: VeinRecord) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match rec {
+        .HighWater { hw } => {
+            out.push(1u8)
+            let i: u64 = 0u64
+            while i < 8u64 {
+                out.push(((hw >> (i * 8u64)) & 0xFFu64).to_u8())
+                i += 1u64
+            }
+        },
+        .Retired => {
+            out.push(2u8)
+        },
+    }
+    out
+}
+
+/// Decode a `VeinRecord` from canonical little-endian bytes (`Vein/Step.lean:40`).
+pub fn decode_vein_record(bytes: [u8]) -> Option<VeinRecord> {
+    let len = bytes.len()
+    if len == 0u64 {
+        return Option.None<VeinRecord>
+    }
+    let tag = bytes[0]
+    if tag == 1u8 {
+        if len != 9u64 {
+            return Option.None<VeinRecord>
+        }
+        let hw: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            hw = hw | (bytes[1u64 + i].to_u64() << (i * 8u64))
+            i += 1u64
+        }
+        return Option.Some(VeinRecord.HighWater { hw })
+    }
+    if tag == 2u8 && len == 1u64 {
+        return Option.Some(VeinRecord.Retired)
+    }
+    Option.None<VeinRecord>
+}
+
+/// Summarize a decoded list of WAL records from one copy (`Vein/Step.lean:55`).
+pub fn summarize_vein_records(recs: Vec<VeinRecord>) -> VeinFileSummary {
+    let acc = VeinFileSummary.Empty
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let r = recs[i]
+        acc = match acc {
+            .Retired => VeinFileSummary.Retired,
+            _ => match r {
+                .Retired => VeinFileSummary.Retired,
+                .HighWater { hw } => VeinFileSummary.HighWater { hw },
+            },
+        }
+        i += 1u64
+    }
+    acc
+}
+
+/// Classify recovery from `(state_sum, anchor_sum)` per the RFC-0010 7-row table (`Vein/Step.lean:83`).
+pub fn classify_vein_recovery(
+    state_sum: VeinFileSummary,
+    anchor_sum: VeinFileSummary,
+) -> VeinRecoveryAction {
+    match state_sum {
+        .Empty => match anchor_sum {
+            .Empty => VeinRecoveryAction.Provision,
+            .Retired => VeinRecoveryAction.EnterStateless,
+            .HighWater { hw: _ } => VeinRecoveryAction.RetireAndStateless,
+        },
+        .Retired => VeinRecoveryAction.EnterStateless,
+        .HighWater { hw: s } => match anchor_sum {
+            .Retired => VeinRecoveryAction.EnterStateless,
+            .Empty => VeinRecoveryAction.RetireAndStateless,
+            .HighWater { hw: a } => {
+                if s == a || s == a + 1u64 {
+                    VeinRecoveryAction.EnterStateful { next: s }
+                } else {
+                    VeinRecoveryAction.RetireAndStateless
+                }
+            },
+        },
+    }
+}
+
+priv fn decode_wal_records(raw: Vec<Vec<u8>>) -> Vec<VeinRecord> {
+    let out = Vec.new<VeinRecord>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        match decode_vein_record(raw[i]) {
+            .Some(r) => out.push(r),
+            .None => {},
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn commit_one_record(mut wal: bloodline.Wal, rec: VeinRecord) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.add(mut b, encode_vein_record(rec))
+    bloodline.WalBatch.commit(move b, mut wal)?
+}
+
+priv fn stage_one_record(mut wal: bloodline.Wal, rec: VeinRecord) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.add(mut b, encode_vein_record(rec))
+    let staged = bloodline.WalBatch.stage(move b, mut wal)?
+    bloodline.StagedBatch.abandon(move staged)
+}
+
+priv struct VeinNode {
+    mode: VeinMode,
+    state_wal: bloodline.Wal,
+    anchor_wal: bloodline.Wal,
+}
+
+priv fn vein_slots_new() -> std.sync.Shared<std.sync.Mutex<Vec<Option<VeinNode>>>> {
+    let slots = Vec.new<Option<VeinNode>>()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        slots.push(Option.None<VeinNode>)
+        i += 1u64
+    }
+    std.sync.Shared.new_mutex<Vec<Option<VeinNode>>>(move slots)
+}
+
+priv fn vein_slots_free(move st: std.sync.Shared<std.sync.Mutex<Vec<Option<VeinNode>>>>) {
+    std.sync.Shared.release_mutex<Vec<Option<VeinNode>>>(move st)
+}
+
+priv fn vein_node_next(
+    mut vn: VeinNode,
+    bug: VeinBug,
+    capacity: u64,
+) -> Permit needs { bloodline.Disk } fails { bloodline.Crash } {
+    match vn.mode {
+        .Stateless => Permit.Stateless,
+        .Stateful { next: n } => {
+            if n >= capacity {
+                commit_one_record(mut vn.state_wal, VeinRecord.Retired)?
+                commit_one_record(mut vn.anchor_wal, VeinRecord.Retired)?
+                vn.mode = VeinMode.Stateless
+                Permit.Stateless
+            } else {
+                let next_hw = n + 1u64
+                match bug {
+                    .None => {
+                        commit_one_record(mut vn.state_wal, VeinRecord.HighWater { hw: next_hw })?
+                        commit_one_record(mut vn.anchor_wal, VeinRecord.HighWater { hw: next_hw })?
+                    },
+                    .IssueBeforeSync => {
+                        stage_one_record(mut vn.state_wal, VeinRecord.HighWater { hw: next_hw })?
+                        stage_one_record(mut vn.anchor_wal, VeinRecord.HighWater { hw: next_hw })?
+                    },
+                }
+                vn.mode = VeinMode.Stateful { next: next_hw }
+                Permit.Stateful { index: n }
+            }
+        },
+    }
+}
+
+/// The Vein signing-index contract driven by `VeinHarness` (RFC-0010#interface).
+pub service Vein {
+    /// Recovers or provisions. Called once per boot, before `next`.
+    fn open(node: bloodline.NodeId) fails { bloodline.Crash }
+    /// Returns an index this node never returned before, or `Stateless`.
+    fn next(node: bloodline.NodeId) -> Permit fails { bloodline.Crash }
+    /// Discards in-memory state after a crash.
+    fn forget(node: bloodline.NodeId)
+}
+
+/// Reference two-copy Vein implementation over `bloodline.Disk` (RFC-0010).
+pub layer ReferenceVein(bug: VeinBug, capacity: u64): Vein needs { bloodline.Disk } {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<Option<VeinNode>>>> = vein_slots_new()
+    defer vein_slots_free(move st)
+
+    fn open(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let rec0 = bloodline.Wal.open(bloodline.FileId(VEIN_STATE_FILE))?
+        let rec1 = bloodline.Wal.open(bloodline.FileId(VEIN_ANCHOR_FILE))?
+        let s_recs = decode_wal_records(rec0.records)
+        let a_recs = decode_wal_records(rec1.records)
+        let s_sum = summarize_vein_records(s_recs)
+        let a_sum = summarize_vein_records(a_recs)
+
+        let state_wal = rec0.wal
+        let anchor_wal = rec1.wal
+        let mode = match classify_vein_recovery(s_sum, a_sum) {
+            .Provision => {
+                commit_one_record(mut state_wal, VeinRecord.HighWater { hw: 0u64 })?
+                commit_one_record(mut anchor_wal, VeinRecord.HighWater { hw: 0u64 })?
+                VeinMode.Stateful { next: 0u64 }
+            },
+            .EnterStateful { next } => VeinMode.Stateful { next },
+            .EnterStateless => VeinMode.Stateless,
+            .RetireAndStateless => {
+                commit_one_record(mut state_wal, VeinRecord.Retired)?
+                commit_one_record(mut anchor_wal, VeinRecord.Retired)?
+                VeinMode.Stateless
+            },
+        }
+
+        let vn = VeinNode { mode, state_wal, anchor_wal }
+        std.sync.Shared.with_mutex<Vec<Option<VeinNode>>, ()>(st) { mut slots =>
+            slots[idx] = Option.Some(vn)
+        }
+    }
+
+    fn next(node: bloodline.NodeId) -> Permit fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let got = std.sync.Shared.with_mutex<Vec<Option<VeinNode>>, Option<VeinNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<VeinNode>)
+        }
+        let .Some(vn) = got else { return Permit.Stateless }
+        let res = try vein_node_next(mut vn, bug, capacity)
+        std.sync.Shared.with_mutex<Vec<Option<VeinNode>>, ()>(st) { mut slots =>
+            slots[idx] = Option.Some(vn)
+        }
+        res?
+    }
+
+    fn forget(node: bloodline.NodeId) {
+        let idx = node.to_u64()
+        std.sync.Shared.with_mutex<Vec<Option<VeinNode>>, ()>(st) { mut slots =>
+            slots[idx] = Option.None<VeinNode>
+        }
+    }
+}
+
+/// Protocol harness connecting `Vein` to the bloodline simulator (RFC-0010#interface).
+pub layer VeinHarness(): bloodline.Protocol needs { Vein, bloodline.Probe } {
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        Vein.open(node)?
+    }
+
+    fn on_request(node: bloodline.NodeId, id: u32, _arg: u64) fails { bloodline.Crash } {
+        match Vein.next(node)? {
+            .Stateful { index } => {
+                bloodline.Probe.emit(bloodline.Observation.IndexIssued { id, index })
+            },
+            .Stateless => {
+                bloodline.Probe.emit(bloodline.Observation.StatelessSigned { id })
+            },
+        }
+    }
+
+    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+    fn on_timer(_node: bloodline.NodeId, _timer: bloodline.TimerId) fails { bloodline.Crash } {}
+
+    fn on_crash(node: bloodline.NodeId) {
+        Vein.forget(node)
+    }
+}
