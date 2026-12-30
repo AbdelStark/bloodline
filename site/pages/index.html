@@ -31,7 +31,7 @@
 <div class="table" tabindex="0" role="region" aria-label="Records around the cursor"><table class="log"><thead><tr><th scope="col">Record</th><th scope="col">Time</th><th scope="col">Node</th><th scope="col">Event</th></tr></thead><tbody id="log"></tbody></table></div>
 <div class="legend">
 <p><b>Reading the paper.</b> Each pen draws the length of one node's log. A slanted line is a message on its way. A bar across the lane is a crash, and the pen lifts until the node starts again at the open circle. The thick base line is a leader.</p>
-<p>The Lean 4 reference engine made these recordings when this page was built. The Blood engine does not exist yet.</p>
+<p>The Lean 4 reference engine made these recordings when this page was built. The Blood engine does not run Raft yet.</p>
 <p class="mono quiet" id="proof"></p>
 </div>
 </div>
@@ -71,14 +71,15 @@
 <h2 id="state-title">Where the recording stops</h2>
 <div class="columns">
 <div><h3>Works today</h3><ul>
+<li>The simulator in Blood, with the <code>echo</code> protocol and a command line</li>
 <li>The executable Lean model: engine, disk, monitors and three protocols</li>
 <li>Planted bugs that the monitors find, as above</li>
 <li>Proofs for the disk, for Vein, and for elections and logs in Raft</li>
 </ul></div>
 <div><h3>Comes next</h3><ul>
-<li>The simulator in Blood, compared with the model record by record</li>
+<li>Raft and Vein in Blood, compared with the model record by record</li>
 <li>Shrinking a failing run to its smallest cause</li>
-<li>The command line, and this recorder with any seed you like</li>
+<li>This recorder, with any seed you like</li>
 </ul></div>
 </div>
 <p><a class="button main" href="docs/start.html">Run the model yourself</a> <a class="button" href="docs/status.html">Full status</a></p>

@@ -96,6 +96,8 @@ To reproduce locally, copy the command from `input.json` (or from the job summar
 blood run bloodline_cli.main -- replay --chaos <config_b64url> --seed <seed> --print
 ```
 
+The [code of conduct](CODE_OF_CONDUCT.md) applies everywhere in the project.
+
 ## Licence
 
 All contributions are accepted under the [MIT License](LICENSE). Every third-party file keeps its notice.

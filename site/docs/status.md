@@ -9,7 +9,11 @@ There is no release, and nothing is stable before version 1.0.
 | Part | State |
 |---|---|
 | Lean model | Event loop, disk, write-ahead log, monitors, Raft, Vein and Echo, with the binary log format |
-| Planted bugs | The monitors find both Raft bugs, and the recordings show it |
+| Simulator in Blood | Event loop, network, disk, faults and monitors, with the same binary log |
+| Echo in Blood | The first protocol that runs on it |
+| Command line | `bloodline run` and `bloodline replay`, for `echo` |
+| Comparison of the two engines | The shared `echo` runs match byte for byte |
+| Planted bugs | In the model, the monitors find both Raft bugs, and the recordings show it |
 | Proofs | The disk, Vein, at most one Raft leader for each term, and log matching in Raft |
 | Gates | Purity, axioms, workflow rules, documentation links, and the separation of model and implementation |
 
@@ -17,11 +21,9 @@ There is no release, and nothing is stable before version 1.0.
 
 | Part | Design |
 |---|---|
-| The simulator in Blood (`core/`) | [RFC-0003](../../docs/rfcs/RFC-0003-scheduler-and-fault-engine.md) |
-| The protocols in Blood (`examples/`) | [RFC-0009](../../docs/rfcs/RFC-0009-raft-reference.md), [RFC-0010](../../docs/rfcs/RFC-0010-vein-recovery.md) |
-| Comparison of the two engines | [RFC-0012](../../docs/rfcs/RFC-0012-conformance-and-change-isolation.md) |
+| Raft and Vein in Blood (`examples/`) | [RFC-0009](../../docs/rfcs/RFC-0009-raft-reference.md), [RFC-0010](../../docs/rfcs/RFC-0010-vein-recovery.md) |
 | The shrinker | [RFC-0008](../../docs/rfcs/RFC-0008-trace-shrinker.md) |
-| The command line | [RFC-0013](../../docs/rfcs/RFC-0013-command-line.md) |
+| `bloodline shrink` | [RFC-0013](../../docs/rfcs/RFC-0013-command-line.md) |
 | The visualizer for any seed, with share links | [RFC-0014](../../docs/rfcs/RFC-0014-wasm-module-and-visualizer.md) |
 | Benchmarks. No speed is claimed until they exist | [RFC-0015](../../docs/rfcs/RFC-0015-benchmarks.md) |
 
