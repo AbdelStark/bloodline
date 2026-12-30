@@ -1,0 +1,10 @@
+name = "bloodline-spec"
+version = "0.1.0"
+defaultTargets = ["Bloodline", "bloodline-spec"]
+
+[[lean_lib]]
+name = "Bloodline"
+
+[[lean_exe]]
+name = "bloodline-spec"
+root = "Main"

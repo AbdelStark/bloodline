@@ -9,6 +9,7 @@ htmlcov/
 dist/
 site-dist/
 .blood/
+spec/.lake/
 .cache/
 runs/
 data/

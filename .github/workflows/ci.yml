@@ -98,3 +98,33 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node conformance/isolation.mjs
+
+  spec:
+    name: spec
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Build Lean specification
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          auto-config: false
+          build: true
+          use-mathlib-cache: false
+          use-github-cache: true
+          lake-package-directory: spec
+
+      - name: Run Lean axiom audit
+        run: node conformance/audit-lean.mjs
+
+      - name: Check Lean forbidden tokens
+        run: node conformance/gates.mjs
