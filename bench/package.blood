@@ -1,0 +1,8 @@
+Package {
+    name: "bloodline_bench"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodline", caps: [] }
+        Dep { name: "bloodline_examples", caps: [] }
+    ]
+}

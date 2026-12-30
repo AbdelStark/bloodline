@@ -1,0 +1,5 @@
+namespace bloodline_examples
+
+test "examples workspace smoke" {
+    assert 1u64 + 1u64 == 2u64
+}

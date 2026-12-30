@@ -1,0 +1,7 @@
+Package {
+    name: "bloodline_live"
+    caps: [.Fs, .Clock, .Random]
+    deps: [
+        Dep { name: "bloodline", caps: [] }
+    ]
+}
