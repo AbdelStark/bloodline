@@ -20,7 +20,6 @@ pub struct ShrinkResult {
     runs: u32,
     minimal: bool,
     initial_faults: u64,
-    trace_hash: u64,
 }
 
 /// Error returned when a run cannot be shrunk (RFC-0008#interface).
@@ -34,7 +33,6 @@ priv struct CacheEntry {
     matched: bool,
     violation: Option<Violation>,
     event_index: u64,
-    trace_hash: u64,
     fired: Vec<FiredFault>,
 }
 
@@ -42,7 +40,6 @@ priv enum EvalOutcome {
     HitMatch {
         violation: Violation,
         event_index: u64,
-        trace_hash: u64,
         fired: Vec<FiredFault>,
     },
     NoMatch,
@@ -58,7 +55,6 @@ priv struct ShrinkState {
     best_faults: Vec<FiredFault>,
     best_violation: Violation,
     best_event_index: u64,
-    best_trace_hash: u64,
     cache: std.Map<str, CacheEntry>,
 }
 
@@ -173,7 +169,8 @@ priv fn cache_key(ids: Vec<u64>) -> str {
     key
 }
 
-/// Extracts the 0-based `Violation` record index if the log was recorded, else `res.steps`.
+/// Extracts the 0-based triggering record index before `Violation` if the log was recorded,
+/// matching `cli/replay.blood` and RFC-0007, else falls back to `res.steps`.
 priv fn result_event_index(res: RunResult) -> u64 {
     if res.log.len() > 0u64 {
         match try decode_log(res.log) {
@@ -181,7 +178,7 @@ priv fn result_event_index(res: RunResult) -> u64 {
                 let i: u64 = 0u64
                 while i < ev_log.records.len() {
                     if ev_log.records[i].kind == RecordKind.Violation {
-                        return i
+                        return if i > 0u64 { i - 1u64 } else { 0u64 }
                     }
                     i += 1u64
                 }
@@ -276,7 +273,6 @@ priv fn build_result(st: ShrinkState, minimal: bool) -> ShrinkResult {
         runs: st.runs,
         minimal,
         initial_faults: st.initial_faults,
-        trace_hash: st.best_trace_hash,
     }
 }
 
@@ -295,7 +291,6 @@ priv fn eval_candidate(
                         return EvalOutcome.HitMatch {
                             violation: v,
                             event_index: entry.event_index,
-                            trace_hash: entry.trace_hash,
                             fired: clone_fired_vec(entry.fired),
                         }
                     },
@@ -322,13 +317,11 @@ priv fn eval_candidate(
                     matched: true,
                     violation: Option.Some(v),
                     event_index: ev_idx,
-                    trace_hash: res.trace_hash,
                     fired: clone_fired_vec(fired),
                 })
                 return EvalOutcome.HitMatch {
                     violation: v,
                     event_index: ev_idx,
-                    trace_hash: res.trace_hash,
                     fired,
                 }
             }
@@ -340,7 +333,6 @@ priv fn eval_candidate(
         matched: false,
         violation: Option.None<Violation>,
         event_index: ev_idx,
-        trace_hash: res.trace_hash,
         fired: Vec.new<FiredFault>(),
     })
     EvalOutcome.NoMatch
@@ -351,13 +343,11 @@ priv fn accept_match(
     mut st: ShrinkState,
     v: Violation,
     ev_idx: u64,
-    trace_hash: u64,
     fired: Vec<FiredFault>,
 ) {
     st.best_faults = clone_fired_vec(fired)
     st.best_violation = v
     st.best_event_index = ev_idx
-    st.best_trace_hash = trace_hash
 }
 
 /// Computes the lowered `max_events` for candidate runs (`2 * steps`, clamped to `1..=10_000_000`
@@ -412,7 +402,6 @@ pub fn shrink(
         best_faults: clone_fired_vec(init_faults),
         best_violation: init_viol,
         best_event_index: init_ev_idx,
-        best_trace_hash: init_res.trace_hash,
         cache: std.Map.new<str, CacheEntry>(),
     }
 
@@ -440,10 +429,9 @@ pub fn shrink(
         matched: true,
         violation: Option.Some(check_viol),
         event_index: check_ev_idx,
-        trace_hash: check_res.trace_hash,
         fired: clone_fired_vec(check_fired),
     })
-    accept_match(mut st, check_viol, check_ev_idx, check_res.trace_hash, check_fired)
+    accept_match(mut st, check_viol, check_ev_idx, check_fired)
 
     // Phase 1: Classes, in exact RFC-0008 order:
     // ClockJump, Drift, Duplicate, Reorder, SectorTear, SectorLose, Drop, Partition, Crash, Rollback.
@@ -473,8 +461,8 @@ pub fn shrink(
         }
         if without.len() < st.best_faults.len() {
             match eval_candidate(mut st, without, run) {
-                .HitMatch { violation, event_index, trace_hash, fired } => {
-                    accept_match(mut st, violation, event_index, trace_hash, fired)
+                .HitMatch { violation, event_index, fired } => {
+                    accept_match(mut st, violation, event_index, fired)
                 },
                 .NoMatch => {},
                 .BudgetExhausted => return build_result(st, false),
@@ -507,8 +495,8 @@ pub fn shrink(
             }
             if cand.len() < st.best_faults.len() {
                 match eval_candidate(mut st, cand, run) {
-                    .HitMatch { violation, event_index, trace_hash, fired } => {
-                        accept_match(mut st, violation, event_index, trace_hash, fired)
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
                         epochs = sorted_epochs(st.best_faults)
                         ep_n = 2u64
                         reduced = true
@@ -537,8 +525,8 @@ pub fn shrink(
                 }
                 if cand.len() < st.best_faults.len() {
                     match eval_candidate(mut st, cand, run) {
-                        .HitMatch { violation, event_index, trace_hash, fired } => {
-                            accept_match(mut st, violation, event_index, trace_hash, fired)
+                        .HitMatch { violation, event_index, fired } => {
+                            accept_match(mut st, violation, event_index, fired)
                             epochs = sorted_epochs(st.best_faults)
                             let next_n = if parts > 2u64 { parts - 1u64 } else { 2u64 }
                             ep_n = if next_n > epochs.len() { epochs.len() } else { next_n }
@@ -584,8 +572,8 @@ pub fn shrink(
             }
             if cand.len() < flen {
                 match eval_candidate(mut st, cand, run) {
-                    .HitMatch { violation, event_index, trace_hash, fired } => {
-                        accept_match(mut st, violation, event_index, trace_hash, fired)
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
                         f_n = 2u64
                         reduced = true
                     },
@@ -612,8 +600,8 @@ pub fn shrink(
                 }
                 if cand.len() < flen {
                     match eval_candidate(mut st, cand, run) {
-                        .HitMatch { violation, event_index, trace_hash, fired } => {
-                            accept_match(mut st, violation, event_index, trace_hash, fired)
+                        .HitMatch { violation, event_index, fired } => {
+                            accept_match(mut st, violation, event_index, fired)
                             let next_n = if parts > 2u64 { parts - 1u64 } else { 2u64 }
                             let cur_len = st.best_faults.len()
                             f_n = if next_n > cur_len { cur_len } else { next_n }
@@ -657,8 +645,8 @@ pub fn shrink(
             }
             if without.len() < st.best_faults.len() {
                 match eval_candidate(mut st, without, run) {
-                    .HitMatch { violation, event_index, trace_hash, fired } => {
-                        accept_match(mut st, violation, event_index, trace_hash, fired)
+                    .HitMatch { violation, event_index, fired } => {
+                        accept_match(mut st, violation, event_index, fired)
                         removed_any = true
                     },
                     .NoMatch => {},

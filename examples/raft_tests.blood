@@ -785,7 +785,7 @@ test "Raft bug modes catch violations on default profile golden seeds and pass w
     assert clean6.violation is .None
 }
 
-test "shrink reduces Raft VoteAmnesia and AckBeforeFsync golden seeds to <=10 1-minimal faults" {
+test "shrink reduces Raft VoteAmnesia and AckBeforeFsync golden seeds to 1-minimal fault sets" {
     // 1. VoteAmnesia golden seed 274 (storm, 3 nodes, max_events=5000).
     let cfg_va = bloodline.Config.profile(.Raft, .Storm)
     cfg_va.nodes = 3u8
