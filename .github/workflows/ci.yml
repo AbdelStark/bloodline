@@ -334,6 +334,14 @@ jobs:
       - name: Run site build unit tests
         run: node --test 'site/*.test.mjs'
 
+      - name: Install Playwright browsers for site tests
+        run: |
+          npm --prefix site ci
+          npx --prefix site playwright install --with-deps chromium firefox
+
+      - name: Run headless Chromium and Firefox browser and accessibility tests
+        run: node site/browser.spec.mjs
+
       - name: Upload the site
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
