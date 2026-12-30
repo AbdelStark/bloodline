@@ -1,5 +1,12 @@
 // What build.mjs needs to know about this project.
 import { escape } from './markdown.mjs'
+import {
+  parseAuditTheorems,
+  parseBenchDocument,
+  parseGoldenSummary,
+  renderThroughputChartSvg,
+  renderWasmBudgetGaugeSvg,
+} from './charts.mjs'
 
 const summary = 'Deterministic simulation testing for distributed protocols, in Blood and Lean 4. One seed holds the whole run, including the crash. Look at real recorded runs.'
 
@@ -18,10 +25,20 @@ function formatMetric(row) {
   return `${row.median} ${row.unit}`
 }
 
-function loadBenchmarkValues(read, fail) {
-  const baseline = JSON.parse(read('bench/baseline.json'))
-  if (!Array.isArray(baseline.results) || baseline.results.length === 0) {
-    fail('bench/baseline.json has no results')
+function formatSpread(row) {
+  if (row.q1 === row.q3) return 'single sample'
+  if (row.unit === '1/s') return `${formatInt(row.q1)} to ${formatInt(row.q3)}`
+  if (row.unit === 'h/s') return `${row.q1.toFixed(2)} to ${row.q3.toFixed(2)}`
+  if (row.unit === 'ms') return `${Math.round(row.q1)} to ${Math.round(row.q3)} ms`
+  return `${formatInt(row.q1)} to ${formatInt(row.q3)} ${row.unit}`
+}
+
+function loadArtifactValues(read, fail) {
+  let baseline
+  try {
+    baseline = parseBenchDocument(read('bench/baseline.json'))
+  } catch (err) {
+    fail(err.message)
   }
   const lookup = (workload, target, metric) => {
     const row = baseline.results.find((r) => r.workload === workload && r.target === target && r.metric === metric)
@@ -43,8 +60,14 @@ function loadBenchmarkValues(read, fail) {
   const benchCommit = String(baseline.commit ?? '').slice(0, 7)
 
   const tableRows = baseline.results.map((row) =>
-    `<tr><td><code>${escape(row.workload)}</code></td><td>${escape(row.target)}</td><td><code>${escape(row.metric)}</code></td><td>${escape(formatMetric(row))}</td><td><code>${escape(row.trace_hash)}</code></td></tr>`
+    `<tr><td><code>${escape(row.workload)}</code></td><td>${escape(row.target)}</td><td><code>${escape(row.metric)}</code></td><td>${escape(formatMetric(row))}</td><td>${escape(formatSpread(row))}</td><td><code>${escape(row.trace_hash)}</code></td></tr>`
   ).join('\n')
+
+  const theorems = parseAuditTheorems(read('spec/Bloodline/Audit.lean'))
+  const theoremRows = theorems.map((t) =>
+    `<tr><td>${escape(t.group)}</td><td><code>${escape(t.fullName)}</code></td><td>Standard axioms only (no <code>sorry</code>)</td></tr>`
+  ).join('\n')
+  const golden = parseGoldenSummary(read('conformance/golden.tsv'))
 
   return {
     bench_raft3_calm_eps: formatInt(raft3CalmNative.median),
@@ -61,6 +84,12 @@ function loadBenchmarkValues(read, fail) {
     bench_commit: escape(benchCommit),
     bench_commit_full: escape(String(baseline.commit ?? '')),
     bench_rows: tableRows,
+    bench_throughput_svg: renderThroughputChartSvg(baseline),
+    bench_wasm_gauge_svg: renderWasmBudgetGaugeSvg(baseline),
+    proof_theorem_count: String(theorems.length),
+    proof_theorem_rows: theoremRows,
+    golden_run_count: String(golden.totalRuns),
+    golden_violation_count: String(golden.violationRuns),
   }
 }
 
@@ -73,7 +102,7 @@ export default {
   nav: [['Play', 'play/index.html'], ['Docs', 'docs/index.html'], ['Benchmarks', 'benchmarks/index.html'], ['Status', 'docs/status.html']],
   copy: [['site/emit/out', 'recordings'], ['bench/baseline.json', 'data/baseline.json'], ['site/play', 'play']],
   modules: ['play/engine/v1/bloodline.wasm'],
-  values: loadBenchmarkValues,
+  values: loadArtifactValues,
   pages: [
     { file: 'index.html', out: 'index.html', title: 'bloodline: one seed, the whole history', className: 'landing', description: summary,
       css: ['theme.css', 'landing.css'], scripts: ['recorder.mjs'], plainHeader: true },

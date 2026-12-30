@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildSite, CSP_POLICY } from './build.mjs'
+import { parseAuditTheorems, parseBenchDocument } from './charts.mjs'
 import siteConfig from './site.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -132,6 +133,44 @@ test('required routes and live benchmark figures from bench/baseline.json are re
     assert.ok(indexHtml.includes(formatted), `index.html missing live benchmark figure ${formatted}`)
     assert.ok(benchHtml.includes(formatted), `benchmarks/index.html missing live benchmark figure ${formatted}`)
     assert.ok(indexHtml.includes('Do not use it in production clusters'), 'index.html missing non-production notice')
+
+    // Charts have accessible SVG role="img" + aria-label and audited theorem list matches spec/Bloodline/Audit.lean.
+    assert.ok(benchHtml.includes('<svg class="bench-chart"'), 'benchmarks/index.html missing SVG charts')
+    assert.ok(benchHtml.includes('role="img" aria-label="Native versus WebAssembly throughput'), 'throughput chart missing accessible label')
+    const theorems = parseAuditTheorems(readFileSync(join(root, 'spec/Bloodline/Audit.lean'), 'utf8'))
+    assert.ok(benchHtml.includes(`<strong>${theorems.length} audited theorems</strong>`), 'benchmarks/index.html theorem count mismatch')
+    for (const t of theorems) {
+      assert.ok(benchHtml.includes(t.fullName), `benchmarks/index.html missing audited theorem ${t.fullName}`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('benchmark parser and build reject documents with wrong schema version', () => {
+  const baseline = JSON.parse(readFileSync(join(root, 'bench/baseline.json'), 'utf8'))
+  assert.throws(
+    () => parseBenchDocument({ ...baseline, schema: 'bloodline.bench/2' }),
+    /unsupported benchmark schema/,
+  )
+  assert.throws(
+    () => parseBenchDocument({ ...baseline, schema: undefined }),
+    /unsupported benchmark schema/,
+  )
+
+  const dir = mkdtempSync(join(tmpdir(), 'bloodline-site-bad-schema-'))
+  try {
+    const badSchemaSite = {
+      ...siteConfig,
+      values: (read, fail) => siteConfig.values(
+        (p) => (p === 'bench/baseline.json' ? JSON.stringify({ ...baseline, schema: 'bloodline.bench/99' }) : read(p)),
+        fail,
+      ),
+    }
+    assert.throws(
+      () => buildSite({ root, dist: dir, site: badSchemaSite, quiet: true }),
+      /unsupported benchmark schema/,
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
