@@ -4,6 +4,8 @@ The source of [abdelstark.github.io/bloodline/](https://abdelstark.github.io/blo
 
 ```sh
 (cd spec && lake build && lake env lean --run ../site/emit/Emit.lean ../site/emit/out)
+mkdir -p site/play/engine/v1
+blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o site/play/engine/v1/bloodline.wasm
 node site/build.mjs --serve
 ```
 
