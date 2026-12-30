@@ -87,7 +87,7 @@ pub fn parse_top_level(args: [str]) -> TopAction fails { CliError } {
     }
 }
 
-priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
     match parse_top_level(args)? {
         .Version => {
             write_stdout(version_text())?
@@ -98,10 +98,13 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
             EXIT_OK
         },
         .Command { name, rest } => {
+            if name == "run" {
+                return execute_run(rest)?
+            }
             if name == "replay" {
                 return execute_replay(rest)?
             }
-            // Validate any CONFIG flags up front; run/shrink land in #46 and #57.
+            // Validate any CONFIG flags up front; shrink lands in #57.
             let _cfg = parse_config_args(rest)?
             fail CliError.InvalidArgs {
                 message: "command '${name}' is not implemented yet",
@@ -113,8 +116,10 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
 /// Binary entry point for `bloodline`.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    match try dispatch(args) {
-        .Ok(code) => code,
-        .Err(err) => report_error(err),
+    provide { std.tasks.PoolTasks } {
+        match try dispatch(args) {
+            .Ok(code) => code,
+            .Err(err) => report_error(err),
+        }
     }
 }
