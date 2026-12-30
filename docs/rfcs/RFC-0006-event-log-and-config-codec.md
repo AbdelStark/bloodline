@@ -69,11 +69,11 @@ Presets are code constants, not part of the format:
 
 | Profile | Purpose |
 |---|---|
-| `calm` | all fault rates zero, zero drift |
-| `default` | drop 1%, duplicate 0.5%, reorder 2% within 20 ms, partition 10% (30% asymmetric), crash 5%, drift up to 200 ppm, jumps 1% up to 5 s, lose 30%, tear 10% |
-| `storm` | drop 10%, duplicate 5%, reorder 20% within 50 ms, partition 30%, crash 20%, drift up to 10,000 ppm, jumps 10%, lose 50%, tear 30% |
+| `calm` | all `*_ppm` fault rates 0, `clock_drift_ppm = 0`, `reorder_window_us = 20_000` (20 ms), `clock_jump_max_us = 5_000_000` (5 s) |
+| `default` | drop 1%, duplicate 0.5%, reorder 2% within 20 ms, partition 10% (30% asymmetric), crash 5%, drift up to 200 ppm, jumps 1% up to 5 s, lose 30%, tear 10%, rollback 0% |
+| `storm` | drop 10%, duplicate 5%, reorder 20% within 50 ms, partition 30% (30% asymmetric), crash 20%, drift up to 10,000 ppm, jumps 10% up to 5 s, lose 50%, tear 30%, rollback 0% |
 
-All use epochs of 500 ms, latency 1 to 10 ms, downtime up to 300 ms, one request per 20 ms and 20,000 events. Partition, crash and jump rates are per epoch. `max_events` can be raised without changing any earlier part of the log.
+All three profiles use `version = 1`, `bug = 0`, default `nodes` per protocol (3 for Raft and Echo, 1 for Vein), epochs of 500 ms (`epoch_us = 500_000`), latency 1 to 10 ms (`1_000` to `10_000` µs), downtime up to 300 ms (`300_000` µs), one request per 20 ms (`20_000` µs), `rollback_ppm = 0`, and 20,000 events. Partition, crash and jump rates are per epoch. `max_events` can be raised without changing any earlier part of the log.
 
 ### Log header, 96 bytes
 

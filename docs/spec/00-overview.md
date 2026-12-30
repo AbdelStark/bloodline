@@ -15,7 +15,7 @@ The combination is the contribution. Blood's own standard library already includ
 ## Users
 
 - **Protocol authors** who want to test consensus or recovery code written in Blood.
-- **Library authors** with crash-sensitive state, `sanguine` first among them.
+- **Library authors** with crash-sensitive or seeded state, `sanguine` (`Vein` over `Disk`) and `bloodtorch` (seeded sampling over `Rng`) documented as the primary integration guides ([RFC-0014](../rfcs/RFC-0014-wasm-module-and-visualizer.md#site)).
 - **Learners** who open a link and watch a split-brain happen.
 
 ## Goals for v0.1
@@ -62,3 +62,5 @@ v0.1.0 is released when M1 to M5 of PRD section 5 are met, as detailed in [07-te
 - **RISK: bug detection rates.** The default fault profile is an estimate. If the planted bugs are too rare to find, the profile changes ([RFC-0009](../rfcs/RFC-0009-raft-reference.md#testing-strategy)).
 - **RISK: throughput.** The targets in [08-performance-budget](08-performance-budget.md) extrapolate from a trivial prototype. They are re-based when the Raft example first runs.
 - **RISK: shrink quality.** Fault identity is stable per link and epoch only. If results are large, the first remedy is a retry phase that tries earlier ordinals on the same link.
+- **RISK: Lean Raft log-matching proof schedule.** Proving log matching over executable handlers without Mathlib may slip the M1 date. Resolution: M2 engine work proceeds against the executable Lean model while proofs continue in parallel ([09-release-and-versioning](09-release-and-versioning.md#milestones)); if a proof step stalls, factor it through intermediate shadow-log invariants before closing M1.
+- **RISK: Blood ownership-checker gaps.** Blood 0.0.28 documents known gaps in its linear/ownership checker ([06-security](06-security.md#threats), T6). Resolution: pin Blood 0.0.28, run the compile-fail suite in CI on every change and compiler upgrade ([RFC-0012](../rfcs/RFC-0012-conformance-and-change-isolation.md#compile-fail-harness)), and block merges on any accepted violation.

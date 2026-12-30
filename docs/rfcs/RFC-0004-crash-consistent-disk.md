@@ -65,7 +65,7 @@ A lost or torn fragment that would have extended the file leaves it shorter. If 
 
 ### Rollback
 
-If `rollback_ppm > 0` and `history` of file 0 is not empty and `fires(Rollback(node, incarnation), rollback_ppm)`: `depth = 1 + below(draw(id,1), 4)`; replace the durable image of file 0 with the entry `min(depth, history.len())` from the end; clear `history`; record `Fault`.
+If `rollback_ppm > 0` and `history` of file 0 is not empty and `fires(Rollback(node, incarnation), rollback_ppm)`: `depth = 1 + below(draw(id,1), 4)`; replace the durable image of file 0 with the entry `min(depth, history.len())` from the end; set `volatile = durable`; clear `history`; record `Fault`.
 
 Rollback breaks the promise of fsync. It exists for the VeinState harness, where storage restored from a snapshot is the threat ([RFC-0010](RFC-0010-vein-recovery.md)). It is off by default, it affects only file 0, and `Config.validate` refuses it for Raft.
 
