@@ -1,0 +1,97 @@
+namespace bloodline
+
+/// Records collected in memory. Nothing has reached the disk.
+pub linear struct WalBatch {
+    priv records: Vec<Vec<u8>>,
+}
+
+/// Starts an empty write-ahead log batch.
+pub fn WalBatch.begin() -> WalBatch {
+    WalBatch { records: Vec.new<Vec<u8>>() }
+}
+
+/// Appends one record payload to `b`.
+pub fn WalBatch.add(mut b: WalBatch, payload: [u8]) {
+    b.records.push(payload.to_vec())
+}
+
+/// Discards all buffered records without touching the disk. Cannot fail.
+pub fn WalBatch.discard(move b: WalBatch) {
+    let WalBatch { records: _ } = move b
+}
+
+/// Written to disk, not yet durable.
+pub linear struct StagedBatch {
+    priv end: u64,
+}
+
+/// Abandons a staged batch without syncing it to durable storage. Cannot fail.
+pub fn StagedBatch.abandon(move s: StagedBatch) {
+    let StagedBatch { end: _ } = move s
+}
+
+/// Leadership held until `expires_us` on the local monotonic clock.
+pub linear struct Lease {
+    priv term: u32,
+    priv expires_us: u64,
+}
+
+/// Acquires a leadership lease for `term` valid while `mono_us < expires_us`.
+pub fn Lease.acquire(term: u32, expires_us: u64) -> Lease {
+    Lease { term, expires_us }
+}
+
+/// Extends `l`'s expiry to `expires_us`. Never moves the expiry backwards.
+pub fn Lease.renew(mut l: Lease, expires_us: u64) {
+    if expires_us > l.expires_us {
+        l.expires_us = expires_us
+    }
+}
+
+/// Returns `true` iff `l` is strictly valid at `mono_us` (`mono_us < expires_us`).
+pub fn Lease.valid_at(l: Lease, mono_us: u64) -> bool {
+    mono_us < l.expires_us
+}
+
+/// Releases the lease and returns its term. Cannot fail.
+pub fn Lease.release(move l: Lease) -> u32 {
+    let Lease { term, expires_us: _ } = move l
+    term
+}
+
+/// An encoded message that has not been sent.
+pub linear struct Frame {
+    priv to: NodeId,
+    priv payload: Vec<u8>,
+}
+
+/// Wraps a destination node and encoded payload into an unsent linear frame.
+pub fn Frame.new(to: NodeId, move payload: Vec<u8>) -> Frame {
+    Frame { to, payload: move payload }
+}
+
+/// Transmits `f` over `Net`, consuming it on both success and `Crash`.
+pub fn Frame.send(move f: Frame) needs { Net } fails { Crash } {
+    let Frame { to, payload } = move f
+    Net.send(to, payload)?
+}
+
+/// Discards an unsent frame without touching the network. Cannot fail.
+pub fn Frame.discard(move f: Frame) {
+    let Frame { to: _, payload: _ } = move f
+}
+
+test "WalBatch buffers records before discard and StagedBatch.abandon consumes without services" {
+    let b = WalBatch.begin()
+    assert b.records.len() == 0u64
+    WalBatch.add(mut b, [1u8, 2u8])
+    WalBatch.add(mut b, [3u8, 4u8, 5u8])
+    assert b.records.len() == 2u64
+    assert b.records[0].len() == 2u64
+    assert b.records[1].len() == 3u64
+    WalBatch.discard(move b)
+
+    let s = StagedBatch { end: 128u64 }
+    assert s.end == 128u64
+    StagedBatch.abandon(move s)
+}
