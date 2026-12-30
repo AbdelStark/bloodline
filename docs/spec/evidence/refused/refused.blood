@@ -1,0 +1,43 @@
+// Every definition here must be refused by `blood check`. Expected code in the comment.
+namespace refused
+
+// linear_not_consumed
+fn drops_batch() { let b = bloodline.WalBatch.begin() }
+
+// linear_not_consumed: the failure edge of `?` drops `b`
+fn crash_edge() needs { bloodline.Net } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.Net.send(1, [1u8])?
+    bloodline.WalBatch.discard(move b)
+}
+
+// use_after_move
+fn discards_twice() {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.discard(move b)
+    bloodline.WalBatch.discard(move b)
+}
+
+// use_after_move: a deferred cleanup cannot guard a token that is later moved
+fn errdefer_guard(mut w: bloodline.Wal) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    errdefer bloodline.WalBatch.discard(move b)
+    bloodline.WalBatch.commit(move b, mut w)?
+}
+
+// linear_not_consumed: a struct that owns a lease
+linear struct Holder { lease: bloodline.Lease }
+fn drops_holder() { let h = Holder { lease: bloodline.Lease.acquire(1, 2) } }
+
+// privacy_violation
+fn forges_batch() {
+    let b = bloodline.WalBatch { records: Vec.new<Vec<u8>>() }
+    bloodline.WalBatch.discard(move b)
+}
+
+// service_wiring: `caps: []`
+fn host_clock() -> u64 { provide { std.sys.Clock.Live } { std.sys.Clock.now() } }
+fn uses_unsafe() { provide { std.Unsafe } { } }
+
+// unhandled_failure
+fn undeclared_crash() needs { bloodline.Net } { bloodline.Net.send(1, [1u8])? }

@@ -1,0 +1,10 @@
+namespace spike.cli
+
+/// Prints one line per seed, then the time for one long run.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    for s in 0u64..6 { std.sys.Stdio.eprintln("$s ${spike.run_seed(s, 1000)}") }
+    let t0 = std.perf.now_ns()
+    let r = spike.run_seed(1, 1000000)
+    std.sys.Stdio.eprintln("1000000 calls: $r in ${(std.perf.now_ns() - t0) / 1000000} ms")
+    0
+}

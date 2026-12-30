@@ -1,0 +1,82 @@
+namespace spike
+
+pub linear struct Lease { priv term: u64 }
+pub fn Lease.grant(term: u64) -> Lease { Lease { term } }
+pub fn Lease.revoke(move l: Lease) -> u64 {
+    let Lease { term } = move l
+    term
+}
+
+/// The protocol under test, one layer per protocol.
+pub service Protocol {
+    fn boot(node: u64)
+    fn on_event(node: u64, ev: u64) -> u64 fails { Crash }
+    fn on_crash(node: u64) -> u64
+}
+
+pub linear struct Leader { priv lease: Lease, priv seen: u64 }
+fn Leader.step(mut n: Leader, ev: u64) -> u64 needs { Disk, Net } fails { Crash } {
+    n.seen = n.seen.wrapping_mul(1099511628211).wrapping_add(ev)
+    let _ = handle((ev & 255).to_u8())?
+    n.seen
+}
+fn Leader.crash(move n: Leader) -> u64 {
+    let Leader { lease, seen } = move n
+    Lease.revoke(move lease) ^ seen
+}
+
+fn slot_new() -> std.sync.Shared<std.sync.Mutex<Option<Leader>>> {
+    std.sync.Shared.new_mutex<Option<Leader>>(Option.None)
+}
+fn slot_free(move s: std.sync.Shared<std.sync.Mutex<Option<Leader>>>) {
+    std.sync.Shared.release_mutex_with<Option<Leader>>(move s) { move v =>
+        if move v is .Some(l) { let _ = Leader.crash(move l) }
+    }
+}
+
+pub layer Raft(): Protocol needs { Disk, Net } {
+    let st: std.sync.Shared<std.sync.Mutex<Option<Leader>>> = slot_new()
+    defer slot_free(move st)
+    fn boot(node: u64) {
+        std.sync.Shared.with_mutex<Option<Leader>, ()>(st) { mut s =>
+            let old = std.mem.replace(mut s, Option.Some(Leader { lease: Lease.grant(3), seen: node }))
+            if move old is .Some(l) { let _ = Leader.crash(move l) }
+        }
+    }
+    fn on_event(node: u64, ev: u64) -> u64 fails { Crash } {
+        let got = std.sync.Shared.with_mutex<Option<Leader>, Option<Leader>>(st) { mut s => std.mem.replace(mut s, Option.None) }
+        let .Some(l) = move got else { return 0 }
+        let r = try Leader.step(mut l, ev)
+        std.sync.Shared.with_mutex<Option<Leader>, ()>(st) { mut s =>
+            let old = std.mem.replace(mut s, Option.Some(move l))
+            if move old is .Some(x) { let _ = Leader.crash(move x) }
+        }
+        r?
+    }
+    fn on_crash(node: u64) -> u64 {
+        let got = std.sync.Shared.with_mutex<Option<Leader>, Option<Leader>>(st) { mut s => std.mem.replace(mut s, Option.None) }
+        let .Some(l) = move got else { return 0 }
+        Leader.crash(move l)
+    }
+}
+
+pub fn drive(seed: u64, steps: u64) -> u64 needs { Protocol } {
+    let rng = std.rand.seeded(seed)
+    let h: u64 = 14695981039346656037
+    Protocol.boot(0)
+    for _ in 0..steps {
+        let ev = rng.next()
+        let r = try { Protocol.on_event(0, ev)? } catch { Crash { .. } => {
+            let t = Protocol.on_crash(0)
+            Protocol.boot(0)
+            t } }
+        h = std.hash.mix64(h ^ r)
+    }
+    h
+}
+
+pub fn run_seed(seed: u64, steps: u64) -> u64 {
+    provide { CtlMem(steps * 3 + seed % 7), SimD, SimN, Raft() } { drive(seed, steps) }
+}
+
+@export("bl_run") pub fn bl_run(seed: u64, steps: u64) -> u64 { run_seed(seed, steps) }
