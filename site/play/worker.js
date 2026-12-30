@@ -1,13 +1,61 @@
 // RFC-0014 Web Worker entry point and testable message handler.
 // Zero external dependencies; runs in a browser Module Worker and in Node.js tests.
 
-import { decodeConfig } from './config.js'
+import { ConfigError, decodeConfig } from './config.js'
 import { LINK_MAX_EVENTS, SLIDER_MAX_EVENTS, WasmEngine } from './engine.js'
 import { encodeChaos, formatSeed } from './url.js'
 
 export function buildCliCommand(seed, cfg) {
   const seedStr = typeof seed === 'bigint' ? formatSeed(seed) : String(seed)
   return `bloodline replay --chaos ${encodeChaos(cfg)} --seed ${seedStr}`
+}
+
+export function resolveEngineUrl(manifest, version, baseUrl = import.meta.url) {
+  const versions = manifest?.versions ?? {}
+  const entry = versions[String(version)]
+  if (!entry || typeof entry.path !== 'string') {
+    const available = Object.keys(versions).sort((a, b) => Number(a) - Number(b))
+    const err = new Error(
+      `config version ${version} is not supported by this site (available versions: ${available.join(', ') || 'none'})`,
+    )
+    err.code = 'UnknownConfigVersion'
+    err.version = version
+    err.available = available
+    throw err
+  }
+  const manifestBase = new URL('./engine/', baseUrl)
+  return new URL(entry.path, manifestBase)
+}
+
+export function createVersionedEngineLoader({ loadManifest, loadEngine, baseUrl = import.meta.url }) {
+  let manifestPromise = null
+  const engines = new Map()
+
+  const getManifest = () => {
+    if (!manifestPromise) {
+      manifestPromise = Promise.resolve().then(loadManifest).catch((err) => {
+        manifestPromise = null
+        throw err
+      })
+    }
+    return manifestPromise
+  }
+
+  return async function getEngine(version) {
+    const key = String(version)
+    if (!engines.has(key)) {
+      const manifest = await getManifest()
+      const wasmUrl = resolveEngineUrl(manifest, version, baseUrl)
+      const promise = Promise.resolve()
+        .then(() => loadEngine(wasmUrl, version))
+        .catch((err) => {
+          engines.delete(key)
+          throw err
+        })
+      engines.set(key, promise)
+    }
+    return engines.get(key)
+  }
 }
 
 export function createWorkerHandler({ getEngine, postMessage }) {
@@ -26,6 +74,16 @@ export function createWorkerHandler({ getEngine, postMessage }) {
     try {
       decoded = decodeConfig(configBytes)
     } catch (err) {
+      if (err instanceof ConfigError && err.code === 'Version') {
+        postMessage({
+          id,
+          ok: false,
+          error: 'config',
+          code: 'UnknownConfigVersion',
+          detail: `link uses config version ${err.got}, which needs a newer engine`,
+        })
+        return
+      }
       postMessage({ id, ok: false, error: 'config', detail: err instanceof Error ? err.message : String(err) })
       return
     }
@@ -57,10 +115,12 @@ export function createWorkerHandler({ getEngine, postMessage }) {
     try {
       engine = await getEngine(decoded.version)
     } catch (err) {
+      const isUnknownVersion = err?.code === 'UnknownConfigVersion'
       postMessage({
         id,
         ok: false,
-        error: 'trap',
+        error: isUnknownVersion ? 'config' : 'trap',
+        ...(isUnknownVersion ? { code: 'UnknownConfigVersion' } : {}),
         detail: err instanceof Error ? err.message : String(err),
       })
       return
@@ -104,18 +164,14 @@ const isWorkerScope =
   typeof window === 'undefined'
 
 if (isWorkerScope) {
-  const engines = new Map()
-  const getEngine = async (version) => {
-    if (!engines.has(version)) {
-      const wasmUrl = new URL(`./engine/v${version}/bloodline.wasm`, import.meta.url)
-      const promise = WasmEngine.fromUrl(wasmUrl).catch((err) => {
-        engines.delete(version)
-        throw err
-      })
-      engines.set(version, promise)
-    }
-    return engines.get(version)
-  }
+  const getEngine = createVersionedEngineLoader({
+    loadManifest: async () => {
+      const res = await fetch(new URL('./engine/manifest.json', import.meta.url))
+      if (!res.ok) throw new Error(`failed to fetch engine manifest (${res.status})`)
+      return res.json()
+    },
+    loadEngine: (wasmUrl) => WasmEngine.fromUrl(wasmUrl),
+  })
 
   const handler = createWorkerHandler({
     getEngine,
