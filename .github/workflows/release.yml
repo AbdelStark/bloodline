@@ -1,0 +1,236 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to dry-run against core/package.blood (e.g. v0.1.0-m1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    name: verify-tag
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+      dry_run: ${{ steps.mode.outputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Run release tag verifier tests
+        run: node --test scripts/check-release-tag.test.mjs
+
+      - name: Determine release mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify release tag matches core/package.blood
+        id: check
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: node scripts/check-release-tag.mjs "$RELEASE_TAG" --github-output
+
+  build-cli:
+    name: build-cli (${{ matrix.target }})
+    needs:
+      - verify-tag
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Verify Blood workspace
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build CLI binary when entry point exists
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          if grep -Eq '^[[:space:]]*entry[[:space:]]*:' cli/package.blood; then
+            (cd cli && blood build --release -o "../dist/bloodline-${TARGET}")
+            chmod +x "dist/bloodline-${TARGET}"
+          else
+            echo "CLI entry point not yet present in cli/package.blood; skipping binary build for ${TARGET}."
+          fi
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: ignore
+
+  build-wasm:
+    name: build-wasm
+    needs:
+      - verify-tag
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Build wasm module when exports exist
+        run: |
+          mkdir -p dist
+          if grep -Eq '@export|pub fn bl_' wasm/lib.blood; then
+            blood build wasm --release --target wasm32-unknown-unknown --emit cdylib -o dist/bloodline.wasm
+          else
+            echo "Wasm exports not yet present in wasm/lib.blood; skipping bloodline.wasm build."
+          fi
+
+      - name: Upload wasm artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm
+          path: dist/*
+          if-no-files-found: ignore
+
+  build-spec:
+    name: build-spec
+    needs:
+      - verify-tag
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Build Lean specification
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          auto-config: false
+          build: true
+          use-mathlib-cache: false
+          use-github-cache: true
+          lake-package-directory: spec
+
+      - name: Run Lean axiom audit, source gates, and golden check
+        run: |
+          node conformance/audit-lean.mjs
+          node conformance/gates.mjs
+          node conformance/check-golden.mjs --jobs 4
+
+      - name: Stage Lean emitter and conformance oracle artifacts
+        run: |
+          mkdir -p dist
+          cp spec/.lake/build/bin/bloodline-spec dist/bloodline-spec-linux-x86_64
+          chmod +x dist/bloodline-spec-linux-x86_64
+          cp conformance/seeds.tsv dist/seeds.tsv
+          cp conformance/golden.tsv dist/golden.tsv
+
+      - name: Upload spec artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spec-linux-x86_64
+          path: dist/*
+
+  publish:
+    name: publish
+    needs:
+      - verify-tag
+      - build-cli
+      - build-wasm
+      - build-spec
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          (cd release-assets && LC_ALL=C sha256sum * > ../SHA256SUMS)
+          mv SHA256SUMS release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload assembled release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle-${{ needs.verify-tag.outputs.tag }}
+          path: release-assets/*
+
+      - name: Attest build provenance
+        if: needs.verify-tag.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: needs.verify-tag.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+        run: |
+          args=(release create "$TAG" release-assets/* --title "$TAG" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
