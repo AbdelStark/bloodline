@@ -1,0 +1,409 @@
+namespace bloodline
+
+/// Protocol selector matching RFC-0006 wire codes (`1` Raft, `2` Vein, `3` Echo).
+@derive(Copy, Eq, Show)
+pub enum ProtocolKind {
+    Raft,
+    Vein,
+    Echo,
+}
+
+/// Wire numeric code for `ProtocolKind`.
+pub fn ProtocolKind.code(p: ProtocolKind) -> u8 {
+    match p {
+        .Raft => 1u8,
+        .Vein => 2u8,
+        .Echo => 3u8,
+    }
+}
+
+/// Named chaos profile presets (RFC-0006#named-profiles).
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    Calm,
+    Default,
+    Storm,
+}
+
+/// Closed typed error returned by `Config.decode`, `Config.validate`, and base64url decoding (RFC-0006).
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    Length { got: u64 },
+    Version { got: u8 },
+    UnknownProtocol { got: u8 },
+    UnknownBug { protocol: u8, got: u8 },
+    OutOfRange { offset: u8, value: u64 },
+}
+
+/// Version 1 run configuration, 80 bytes little-endian (RFC-0006#config-version-1-80-bytes).
+@derive(Eq, Show)
+pub struct Config {
+    version: u8,
+    protocol: u8,
+    bug: u8,
+    nodes: u8,
+    max_events: u32,
+    epoch_us: u32,
+    latency_min_us: u32,
+    latency_max_us: u32,
+    drop_ppm: u32,
+    dup_ppm: u32,
+    reorder_ppm: u32,
+    reorder_window_us: u32,
+    partition_ppm: u32,
+    partition_asym_ppm: u32,
+    crash_ppm: u32,
+    downtime_max_us: u32,
+    clock_drift_ppm: u32,
+    clock_jump_ppm: u32,
+    clock_jump_max_us: u32,
+    disk_lose_ppm: u32,
+    disk_tear_ppm: u32,
+    rollback_ppm: u32,
+    client_interval_us: u32,
+}
+
+/// Construct a named profile preset for `protocol` (RFC-0006#named-profiles).
+pub fn Config.profile(protocol: ProtocolKind, prof: Profile) -> Config {
+    let default_nodes: u8 = match protocol {
+        .Raft => 3u8,
+        .Vein => 1u8,
+        .Echo => 3u8,
+    }
+    let proto_code = ProtocolKind.code(protocol)
+    match prof {
+        .Calm => Config {
+            version: 1u8,
+            protocol: proto_code,
+            bug: 0u8,
+            nodes: default_nodes,
+            max_events: 20_000u32,
+            epoch_us: 500_000u32,
+            latency_min_us: 1_000u32,
+            latency_max_us: 10_000u32,
+            drop_ppm: 0u32,
+            dup_ppm: 0u32,
+            reorder_ppm: 0u32,
+            reorder_window_us: 20_000u32,
+            partition_ppm: 0u32,
+            partition_asym_ppm: 0u32,
+            crash_ppm: 0u32,
+            downtime_max_us: 300_000u32,
+            clock_drift_ppm: 0u32,
+            clock_jump_ppm: 0u32,
+            clock_jump_max_us: 5_000_000u32,
+            disk_lose_ppm: 0u32,
+            disk_tear_ppm: 0u32,
+            rollback_ppm: 0u32,
+            client_interval_us: 20_000u32,
+        },
+        .Default => Config {
+            version: 1u8,
+            protocol: proto_code,
+            bug: 0u8,
+            nodes: default_nodes,
+            max_events: 20_000u32,
+            epoch_us: 500_000u32,
+            latency_min_us: 1_000u32,
+            latency_max_us: 10_000u32,
+            drop_ppm: 10_000u32,
+            dup_ppm: 5_000u32,
+            reorder_ppm: 20_000u32,
+            reorder_window_us: 20_000u32,
+            partition_ppm: 100_000u32,
+            partition_asym_ppm: 300_000u32,
+            crash_ppm: 50_000u32,
+            downtime_max_us: 300_000u32,
+            clock_drift_ppm: 200u32,
+            clock_jump_ppm: 10_000u32,
+            clock_jump_max_us: 5_000_000u32,
+            disk_lose_ppm: 300_000u32,
+            disk_tear_ppm: 100_000u32,
+            rollback_ppm: 0u32,
+            client_interval_us: 20_000u32,
+        },
+        .Storm => Config {
+            version: 1u8,
+            protocol: proto_code,
+            bug: 0u8,
+            nodes: default_nodes,
+            max_events: 20_000u32,
+            epoch_us: 500_000u32,
+            latency_min_us: 1_000u32,
+            latency_max_us: 10_000u32,
+            drop_ppm: 100_000u32,
+            dup_ppm: 50_000u32,
+            reorder_ppm: 200_000u32,
+            reorder_window_us: 50_000u32,
+            partition_ppm: 300_000u32,
+            partition_asym_ppm: 300_000u32,
+            crash_ppm: 200_000u32,
+            downtime_max_us: 300_000u32,
+            clock_drift_ppm: 10_000u32,
+            clock_jump_ppm: 100_000u32,
+            clock_jump_max_us: 5_000_000u32,
+            disk_lose_ppm: 500_000u32,
+            disk_tear_ppm: 300_000u32,
+            rollback_ppm: 0u32,
+            client_interval_us: 20_000u32,
+        },
+    }
+}
+
+priv fn check_range(offset: u8, val: u32, lo: u32, hi: u32) fails { ConfigError } {
+    if val < lo || val > hi {
+        fail ConfigError.OutOfRange { offset, value: val.to_u64() }
+    }
+}
+
+/// Validate all configuration bounds and cross-field constraints (RFC-0003, RFC-0006).
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.version != 1u8 {
+        fail ConfigError.Version { got: c.version }
+    }
+    if c.protocol != 1u8 && c.protocol != 2u8 && c.protocol != 3u8 {
+        fail ConfigError.UnknownProtocol { got: c.protocol }
+    }
+    let max_bug: u8 = if c.protocol == 1u8 {
+        2u8
+    } else if c.protocol == 2u8 {
+        1u8
+    } else {
+        0u8
+    }
+    if c.bug > max_bug {
+        fail ConfigError.UnknownBug { protocol: c.protocol, got: c.bug }
+    }
+    if c.protocol == 1u8 {
+        if c.nodes != 3u8 && c.nodes != 5u8 {
+            fail ConfigError.OutOfRange { offset: 3u8, value: c.nodes.to_u64() }
+        }
+    } else {
+        if c.nodes < 1u8 || c.nodes > 8u8 {
+            fail ConfigError.OutOfRange { offset: 3u8, value: c.nodes.to_u64() }
+        }
+    }
+    check_range(4u8, c.max_events, 1u32, 10_000_000u32)?
+    check_range(8u8, c.epoch_us, 1_000u32, 60_000_000u32)?
+    check_range(12u8, c.latency_min_us, 1u32, 10_000_000u32)?
+    check_range(16u8, c.latency_max_us, 1u32, 10_000_000u32)?
+    if c.latency_min_us > c.latency_max_us {
+        fail ConfigError.OutOfRange { offset: 16u8, value: c.latency_max_us.to_u64() }
+    }
+    check_range(20u8, c.drop_ppm, 0u32, 1_000_000u32)?
+    check_range(24u8, c.dup_ppm, 0u32, 1_000_000u32)?
+    check_range(28u8, c.reorder_ppm, 0u32, 1_000_000u32)?
+    check_range(32u8, c.reorder_window_us, 1u32, 60_000_000u32)?
+    check_range(36u8, c.partition_ppm, 0u32, 1_000_000u32)?
+    check_range(40u8, c.partition_asym_ppm, 0u32, 1_000_000u32)?
+    check_range(44u8, c.crash_ppm, 0u32, 1_000_000u32)?
+    check_range(48u8, c.downtime_max_us, 1u32, 60_000_000u32)?
+    check_range(52u8, c.clock_drift_ppm, 0u32, 100_000u32)?
+    check_range(56u8, c.clock_jump_ppm, 0u32, 1_000_000u32)?
+    check_range(60u8, c.clock_jump_max_us, 1u32, 60_000_000u32)?
+    check_range(64u8, c.disk_lose_ppm, 0u32, 1_000_000u32)?
+    check_range(68u8, c.disk_tear_ppm, 0u32, 1_000_000u32)?
+    check_range(72u8, c.rollback_ppm, 0u32, 1_000_000u32)?
+    if c.protocol == 1u8 && c.rollback_ppm != 0u32 {
+        fail ConfigError.OutOfRange { offset: 72u8, value: c.rollback_ppm.to_u64() }
+    }
+    if c.client_interval_us != 0u32 && (c.client_interval_us < 100u32 || c.client_interval_us > 60_000_000u32) {
+        fail ConfigError.OutOfRange { offset: 76u8, value: c.client_interval_us.to_u64() }
+    }
+}
+
+priv fn put_u32_le(mut out: [u8; 80], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn get_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32() << 8u32
+    let b2 = bytes[off + 2u64].to_u32() << 16u32
+    let b3 = bytes[off + 3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+/// Encode `c` into its canonical 80-byte little-endian representation (RFC-0006).
+pub fn Config.encode(c: Config) -> [u8; 80] {
+    let out: [u8; 80] = [0u8; 80]
+    out[0] = c.version
+    out[1] = c.protocol
+    out[2] = c.bug
+    out[3] = c.nodes
+    put_u32_le(mut out, 4u64, c.max_events)
+    put_u32_le(mut out, 8u64, c.epoch_us)
+    put_u32_le(mut out, 12u64, c.latency_min_us)
+    put_u32_le(mut out, 16u64, c.latency_max_us)
+    put_u32_le(mut out, 20u64, c.drop_ppm)
+    put_u32_le(mut out, 24u64, c.dup_ppm)
+    put_u32_le(mut out, 28u64, c.reorder_ppm)
+    put_u32_le(mut out, 32u64, c.reorder_window_us)
+    put_u32_le(mut out, 36u64, c.partition_ppm)
+    put_u32_le(mut out, 40u64, c.partition_asym_ppm)
+    put_u32_le(mut out, 44u64, c.crash_ppm)
+    put_u32_le(mut out, 48u64, c.downtime_max_us)
+    put_u32_le(mut out, 52u64, c.clock_drift_ppm)
+    put_u32_le(mut out, 56u64, c.clock_jump_ppm)
+    put_u32_le(mut out, 60u64, c.clock_jump_max_us)
+    put_u32_le(mut out, 64u64, c.disk_lose_ppm)
+    put_u32_le(mut out, 68u64, c.disk_tear_ppm)
+    put_u32_le(mut out, 72u64, c.rollback_ppm)
+    put_u32_le(mut out, 76u64, c.client_interval_us)
+    out
+}
+
+/// Decode and validate an 80-byte little-endian configuration (RFC-0006).
+pub fn Config.decode(bytes: [u8]) -> Config fails { ConfigError } {
+    if bytes.len() != 80u64 {
+        fail ConfigError.Length { got: bytes.len() }
+    }
+    let cfg = Config {
+        version: bytes[0],
+        protocol: bytes[1],
+        bug: bytes[2],
+        nodes: bytes[3],
+        max_events: get_u32_le(bytes, 4u64),
+        epoch_us: get_u32_le(bytes, 8u64),
+        latency_min_us: get_u32_le(bytes, 12u64),
+        latency_max_us: get_u32_le(bytes, 16u64),
+        drop_ppm: get_u32_le(bytes, 20u64),
+        dup_ppm: get_u32_le(bytes, 24u64),
+        reorder_ppm: get_u32_le(bytes, 28u64),
+        reorder_window_us: get_u32_le(bytes, 32u64),
+        partition_ppm: get_u32_le(bytes, 36u64),
+        partition_asym_ppm: get_u32_le(bytes, 40u64),
+        crash_ppm: get_u32_le(bytes, 44u64),
+        downtime_max_us: get_u32_le(bytes, 48u64),
+        clock_drift_ppm: get_u32_le(bytes, 52u64),
+        clock_jump_ppm: get_u32_le(bytes, 56u64),
+        clock_jump_max_us: get_u32_le(bytes, 60u64),
+        disk_lose_ppm: get_u32_le(bytes, 64u64),
+        disk_tear_ppm: get_u32_le(bytes, 68u64),
+        rollback_ppm: get_u32_le(bytes, 72u64),
+        client_interval_us: get_u32_le(bytes, 76u64),
+    }
+    Config.validate(cfg)?
+    cfg
+}
+
+priv fn b64url_char(idx: u32) -> u8 {
+    if idx < 26u32 {
+        (65u32 + idx).to_u8()
+    } else if idx < 52u32 {
+        (97u32 + (idx - 26u32)).to_u8()
+    } else if idx < 62u32 {
+        (48u32 + (idx - 52u32)).to_u8()
+    } else if idx == 62u32 {
+        45u8 // '-'
+    } else {
+        95u8 // '_'
+    }
+}
+
+priv fn b64url_val(b: u8) -> Option<u32> {
+    if b >= 65u8 && b <= 90u8 {
+        Option.Some((b - 65u8).to_u32())
+    } else if b >= 97u8 && b <= 122u8 {
+        Option.Some((b - 97u8).to_u32() + 26u32)
+    } else if b >= 48u8 && b <= 57u8 {
+        Option.Some((b - 48u8).to_u32() + 52u32)
+    } else if b == 45u8 {
+        Option.Some(62u32)
+    } else if b == 95u8 {
+        Option.Some(63u32)
+    } else {
+        Option.None<u32>
+    }
+}
+
+/// Encode raw bytes into strict RFC 4648 section 5 unpadded base64url.
+pub fn base64url_encode(bytes: [u8]) -> str {
+    let out = Vec.new<u8>()
+    let len = bytes.len()
+    let i: u64 = 0u64
+    while i + 3u64 <= len {
+        let v = (bytes[i].to_u32() << 16u32) | (bytes[i + 1u64].to_u32() << 8u32) | bytes[i + 2u64].to_u32()
+        out.push(b64url_char((v >> 18u32) & 0x3Fu32))
+        out.push(b64url_char((v >> 12u32) & 0x3Fu32))
+        out.push(b64url_char((v >> 6u32) & 0x3Fu32))
+        out.push(b64url_char(v & 0x3Fu32))
+        i += 3u64
+    }
+    let rem = len - i
+    if rem == 1u64 {
+        let v = bytes[i].to_u32()
+        out.push(b64url_char(v >> 2u32))
+        out.push(b64url_char((v & 0x3u32) << 4u32))
+    } else if rem == 2u64 {
+        let v = (bytes[i].to_u32() << 8u32) | bytes[i + 1u64].to_u32()
+        out.push(b64url_char(v >> 10u32))
+        out.push(b64url_char((v >> 4u32) & 0x3Fu32))
+        out.push(b64url_char((v & 0xFu32) << 2u32))
+    }
+    // Every pushed byte is pure ASCII (`[A-Za-z0-9_-]`), so UTF-8 conversion is infallible.
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Strict RFC 4648 section 5 unpadded base64url decoding.
+/// Rejects `=` padding, invalid characters, invalid lengths (`len % 4 == 1`), and non-zero trailing pad bits.
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    let len = s.len()
+    let rem = len % 4u64
+    if rem == 1u64 {
+        return Option.None<Vec<u8>>
+    }
+    let out = Vec.new<u8>()
+    let full = len - rem
+    let i: u64 = 0u64
+    while i < full {
+        let .Some(v0) = b64url_val(s.byte(i)) else { return Option.None<Vec<u8>> }
+        let .Some(v1) = b64url_val(s.byte(i + 1u64)) else { return Option.None<Vec<u8>> }
+        let .Some(v2) = b64url_val(s.byte(i + 2u64)) else { return Option.None<Vec<u8>> }
+        let .Some(v3) = b64url_val(s.byte(i + 3u64)) else { return Option.None<Vec<u8>> }
+        let v = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+        out.push(((v >> 16u32) & 0xFFu32).to_u8())
+        out.push(((v >> 8u32) & 0xFFu32).to_u8())
+        out.push((v & 0xFFu32).to_u8())
+        i += 4u64
+    }
+    if rem == 2u64 {
+        let .Some(v0) = b64url_val(s.byte(full)) else { return Option.None<Vec<u8>> }
+        let .Some(v1) = b64url_val(s.byte(full + 1u64)) else { return Option.None<Vec<u8>> }
+        if (v1 & 0xFu32) != 0u32 {
+            return Option.None<Vec<u8>>
+        }
+        out.push(((v0 << 2u32) | (v1 >> 4u32)).to_u8())
+    } else if rem == 3u64 {
+        let .Some(v0) = b64url_val(s.byte(full)) else { return Option.None<Vec<u8>> }
+        let .Some(v1) = b64url_val(s.byte(full + 1u64)) else { return Option.None<Vec<u8>> }
+        let .Some(v2) = b64url_val(s.byte(full + 2u64)) else { return Option.None<Vec<u8>> }
+        if (v2 & 0x3u32) != 0u32 {
+            return Option.None<Vec<u8>>
+        }
+        let v = (v0 << 12u32) | (v1 << 6u32) | v2
+        out.push(((v >> 10u32) & 0xFFu32).to_u8())
+        out.push(((v >> 2u32) & 0xFFu32).to_u8())
+    }
+    Option.Some(out)
+}
+
+/// Encode `c` to its canonical 107-character unpadded base64url share-link string.
+pub fn Config.encode_base64url(c: Config) -> str {
+    let bytes = Config.encode(c)
+    base64url_encode(bytes)
+}
+
+/// Decode and validate a `Config` from an unpadded base64url string.
+pub fn Config.decode_base64url(s: str) -> Config fails { ConfigError } {
+    let .Some(bytes) = base64url_decode(s) else {
+        fail ConfigError.Length { got: s.len() }
+    }
+    Config.decode(bytes)?
+}

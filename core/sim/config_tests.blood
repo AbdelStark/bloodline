@@ -1,0 +1,233 @@
+namespace bloodline
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let out = Vec.new<u8>()
+    for b in bytes {
+        out.push(hex_nibble(b >> 4u8))
+        out.push(hex_nibble(b & 0xFu8))
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+test "default Raft config matches RFC-0006 shared hex and base64url fixtures" {
+    let cfg = Config.profile(ProtocolKind.Raft, Profile.Default)
+    let raw = Config.encode(cfg)
+    assert raw.len() == 80u64
+
+    let expected_hex = "01010003204e000020a10700e8030000102700001027000088130000204e0000204e0000a0860100e093040050c30000e0930400c800000010270000404b4c00e0930400a086010000000000204e0000"
+    assert bytes_to_hex(raw) == expected_hex
+
+    let b64 = Config.encode_base64url(cfg)
+    let expected_b64 = "AQEAAyBOAAAgoQcA6AMAABAnAAAQJwAAiBMAACBOAAAgTgAAoIYBAOCTBABQwwAA4JMEAMgAAAAQJwAAQEtMAOCTBACghgEAAAAAACBOAAA"
+    assert b64.len() == 107u64
+    assert b64 == expected_b64
+
+    let dec = try Config.decode_base64url(expected_b64)
+    assert dec == Result.Ok<Config, ConfigError>(cfg)
+
+    // Padded base64url must be rejected.
+    let padded = "AQEAAyBOAAAgoQcA6AMAABAnAAAQJwAAiBMAACBOAAAgTgAAoIYBAOCTBABQwwAA4JMEAMgAAAAQJwAAQEtMAOCTBACghgEAAAAAACBOAAA="
+    assert base64url_decode(padded) is .None
+    let r_pad = try Config.decode_base64url(padded)
+    assert r_pad is .Err(_)
+
+    // Non-canonical trailing bits must be rejected ('B' has low bit 1 in a 3-char tail).
+    let non_canon = "AQEAAyBOAAAgoQcA6AMAABAnAAAQJwAAiBMAACBOAAAgTgAAoIYBAOCTBABQwwAA4JMEAMgAAAAQJwAAQEtMAOCTBACghgEAAAAAACBOAAB"
+    assert base64url_decode(non_canon) is .None
+}
+
+test "all 9 profile x protocol presets validate and round-trip" {
+    let protos: [ProtocolKind; 3] = [ProtocolKind.Raft, ProtocolKind.Vein, ProtocolKind.Echo]
+    let profs: [Profile; 3] = [Profile.Calm, Profile.Default, Profile.Storm]
+    for p in protos {
+        for pr in profs {
+            let c = Config.profile(p, pr)
+            let v = try Config.validate(c)
+            assert v is .Ok(_)
+            let enc = Config.encode(c)
+            match try Config.decode(enc) {
+                .Ok(d) => assert d == c,
+                .Err(_) => assert false,
+            }
+            let b64 = Config.encode_base64url(c)
+            assert b64.len() == 107u64
+            match try Config.decode_base64url(b64) {
+                .Ok(d) => assert d == c,
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "round-trip over 200 deterministic random valid configs" {
+    for i in 0u64..200u64 {
+        let p_idx = below(draw(123u64, i, 0u64), 3u64)
+        let protocol: u8 = (p_idx + 1u64).to_u8()
+        let bug: u8 = if protocol == 1u8 {
+            below(draw(123u64, i, 1u64), 3u64).to_u8()
+        } else if protocol == 2u8 {
+            below(draw(123u64, i, 1u64), 2u64).to_u8()
+        } else {
+            0u8
+        }
+        let nodes: u8 = if protocol == 1u8 {
+            if below(draw(123u64, i, 2u64), 2u64) == 0u64 { 3u8 } else { 5u8 }
+        } else {
+            (below(draw(123u64, i, 2u64), 8u64) + 1u64).to_u8()
+        }
+        let lat_min: u32 = (below(draw(123u64, i, 3u64), 50_000u64) + 1u64).to_u32()
+        let lat_max: u32 = lat_min + below(draw(123u64, i, 4u64), 50_000u64).to_u32()
+        let rb: u32 = if protocol == 1u8 { 0u32 } else { below(draw(123u64, i, 5u64), 1_000_001u64).to_u32() }
+        let cli_raw = below(draw(123u64, i, 6u64), 10u64)
+        let cli: u32 = if cli_raw == 0u64 { 0u32 } else { (100u64 + below(draw(123u64, i, 7u64), 100_000u64)).to_u32() }
+
+        let c = Config {
+            version: 1u8,
+            protocol,
+            bug,
+            nodes,
+            max_events: (below(draw(123u64, i, 8u64), 10_000_000u64) + 1u64).to_u32(),
+            epoch_us: (below(draw(123u64, i, 9u64), 59_999_001u64) + 1_000u64).to_u32(),
+            latency_min_us: lat_min,
+            latency_max_us: lat_max,
+            drop_ppm: below(draw(123u64, i, 10u64), 1_000_001u64).to_u32(),
+            dup_ppm: below(draw(123u64, i, 11u64), 1_000_001u64).to_u32(),
+            reorder_ppm: below(draw(123u64, i, 12u64), 1_000_001u64).to_u32(),
+            reorder_window_us: (below(draw(123u64, i, 13u64), 60_000_000u64) + 1u64).to_u32(),
+            partition_ppm: below(draw(123u64, i, 14u64), 1_000_001u64).to_u32(),
+            partition_asym_ppm: below(draw(123u64, i, 15u64), 1_000_001u64).to_u32(),
+            crash_ppm: below(draw(123u64, i, 16u64), 1_000_001u64).to_u32(),
+            downtime_max_us: (below(draw(123u64, i, 17u64), 60_000_000u64) + 1u64).to_u32(),
+            clock_drift_ppm: below(draw(123u64, i, 18u64), 100_001u64).to_u32(),
+            clock_jump_ppm: below(draw(123u64, i, 19u64), 1_000_001u64).to_u32(),
+            clock_jump_max_us: (below(draw(123u64, i, 20u64), 60_000_000u64) + 1u64).to_u32(),
+            disk_lose_ppm: below(draw(123u64, i, 21u64), 1_000_001u64).to_u32(),
+            disk_tear_ppm: below(draw(123u64, i, 22u64), 1_000_001u64).to_u32(),
+            rollback_ppm: rb,
+            client_interval_us: cli,
+        }
+        let enc = Config.encode(c)
+        let dec = try Config.decode(enc)
+        assert dec == Result.Ok<Config, ConfigError>(c)
+    }
+}
+
+test "every single-byte mutation decodes to a different valid config or ConfigError" {
+    let base = Config.profile(ProtocolKind.Raft, Profile.Default)
+    let orig = Config.encode(base)
+    let deltas: [u8; 3] = [1u8, 0x55u8, 0xFFu8]
+    let valid_muts: u64 = 0u64
+    let err_muts: u64 = 0u64
+    for pos in 0u64..80u64 {
+        for d in deltas {
+            let mut_buf: [u8; 80] = orig
+            mut_buf[pos] = orig[pos] ^ d
+            match try Config.decode(mut_buf) {
+                .Ok(other) => {
+                    assert other != base
+                    assert Config.encode(other) == mut_buf
+                    valid_muts += 1u64
+                },
+                .Err(_) => {
+                    err_muts += 1u64
+                },
+            }
+        }
+    }
+    assert valid_muts > 0u64
+    assert err_muts > 0u64
+    assert valid_muts + err_muts == 240u64
+}
+
+test "length, version, protocol, bug, and field bounds at and beyond limits" {
+    let short_buf: [u8; 79] = [0u8; 79]
+    let long_buf: [u8; 81] = [0u8; 81]
+    assert (try Config.decode(short_buf)) == Result.Err<Config, ConfigError>(ConfigError.Length { got: 79u64 })
+    assert (try Config.decode(long_buf)) == Result.Err<Config, ConfigError>(ConfigError.Length { got: 81u64 })
+
+    let bad_ver = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_ver.version = 2u8
+    assert (try Config.validate(bad_ver)) == Result.Err<(), ConfigError>(ConfigError.Version { got: 2u8 })
+
+    let bad_proto = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_proto.protocol = 4u8
+    assert (try Config.validate(bad_proto)) == Result.Err<(), ConfigError>(ConfigError.UnknownProtocol { got: 4u8 })
+
+    let bad_bug = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_bug.bug = 3u8
+    assert (try Config.validate(bad_bug)) == Result.Err<(), ConfigError>(ConfigError.UnknownBug { protocol: 1u8, got: 3u8 })
+
+    let bad_vein_bug = Config.profile(ProtocolKind.Vein, Profile.Default)
+    bad_vein_bug.bug = 2u8
+    assert (try Config.validate(bad_vein_bug)) == Result.Err<(), ConfigError>(ConfigError.UnknownBug { protocol: 2u8, got: 2u8 })
+
+    let bad_echo_bug = Config.profile(ProtocolKind.Echo, Profile.Default)
+    bad_echo_bug.bug = 1u8
+    assert (try Config.validate(bad_echo_bug)) == Result.Err<(), ConfigError>(ConfigError.UnknownBug { protocol: 3u8, got: 1u8 })
+
+    // Nodes bounds
+    let bad_raft_nodes = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_raft_nodes.nodes = 4u8
+    assert (try Config.validate(bad_raft_nodes)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 3u8, value: 4u64 })
+
+    let bad_echo_nodes = Config.profile(ProtocolKind.Echo, Profile.Default)
+    bad_echo_nodes.nodes = 9u8
+    assert (try Config.validate(bad_echo_nodes)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 3u8, value: 9u64 })
+
+    // max_events bounds
+    let bad_max_lo = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_max_lo.max_events = 0u32
+    assert (try Config.validate(bad_max_lo)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 4u8, value: 0u64 })
+
+    let bad_max_hi = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_max_hi.max_events = 10_000_001u32
+    assert (try Config.validate(bad_max_hi)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 4u8, value: 10_000_001u64 })
+
+    // latency_min_us > latency_max_us
+    let bad_lat = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_lat.latency_min_us = 100u32
+    bad_lat.latency_max_us = 99u32
+    assert (try Config.validate(bad_lat)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 16u8, value: 99u64 })
+
+    // clock_drift_ppm bound
+    let bad_drift = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_drift.clock_drift_ppm = 100_001u32
+    assert (try Config.validate(bad_drift)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 52u8, value: 100_001u64 })
+
+    // rollback_ppm disallowed on Raft, allowed up to 1_000_000 on Vein
+    let bad_raft_rb = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_raft_rb.rollback_ppm = 1u32
+    assert (try Config.validate(bad_raft_rb)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 72u8, value: 1u64 })
+
+    let ok_vein_rb = Config.profile(ProtocolKind.Vein, Profile.Default)
+    ok_vein_rb.rollback_ppm = 1_000_000u32
+    assert (try Config.validate(ok_vein_rb)) is .Ok(_)
+
+    let bad_vein_rb = Config.profile(ProtocolKind.Vein, Profile.Default)
+    bad_vein_rb.rollback_ppm = 1_000_001u32
+    assert (try Config.validate(bad_vein_rb)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 72u8, value: 1_000_001u64 })
+
+    // client_interval_us: 0 allowed, 99 rejected, 100 allowed, 60_000_001 rejected
+    let ok_cli0 = Config.profile(ProtocolKind.Raft, Profile.Default)
+    ok_cli0.client_interval_us = 0u32
+    assert (try Config.validate(ok_cli0)) is .Ok(_)
+
+    let bad_cli99 = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_cli99.client_interval_us = 99u32
+    assert (try Config.validate(bad_cli99)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 76u8, value: 99u64 })
+
+    let ok_cli100 = Config.profile(ProtocolKind.Raft, Profile.Default)
+    ok_cli100.client_interval_us = 100u32
+    assert (try Config.validate(ok_cli100)) is .Ok(_)
+
+    let bad_cli_hi = Config.profile(ProtocolKind.Raft, Profile.Default)
+    bad_cli_hi.client_interval_us = 60_000_001u32
+    assert (try Config.validate(bad_cli_hi)) == Result.Err<(), ConfigError>(ConfigError.OutOfRange { offset: 76u8, value: 60_000_001u64 })
+}
