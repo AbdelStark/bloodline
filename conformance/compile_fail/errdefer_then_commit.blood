@@ -1,0 +1,9 @@
+// expect: use_after_move
+// at: cf.errdefer_guard
+namespace cf
+
+fn errdefer_guard(mut w: bloodline.Wal) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    errdefer bloodline.WalBatch.discard(move b)
+    bloodline.WalBatch.commit(move b, mut w)?
+}

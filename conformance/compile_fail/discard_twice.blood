@@ -1,0 +1,9 @@
+// expect: use_after_move
+// at: cf.discards_twice
+namespace cf
+
+fn discards_twice() {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.discard(move b)
+    bloodline.WalBatch.discard(move b)
+}

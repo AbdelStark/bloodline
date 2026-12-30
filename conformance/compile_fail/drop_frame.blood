@@ -1,0 +1,7 @@
+// expect: linear_not_consumed
+// at: cf.drops_frame
+namespace cf
+
+fn drops_frame() {
+    let f = bloodline.Frame.new(1u8, [1u8].to_vec())
+}

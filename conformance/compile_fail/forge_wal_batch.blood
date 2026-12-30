@@ -1,0 +1,8 @@
+// expect: privacy_violation
+// at: cf.forges_batch
+namespace cf
+
+fn forges_batch() {
+    let b = bloodline.WalBatch { records: Vec.new<Vec<u8>>() }
+    bloodline.WalBatch.discard(move b)
+}

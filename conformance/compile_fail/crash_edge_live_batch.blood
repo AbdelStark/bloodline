@@ -1,0 +1,9 @@
+// expect: linear_not_consumed
+// at: cf.crash_edge
+namespace cf
+
+fn crash_edge() needs { bloodline.Net } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.Net.send(1u8, [1u8])?
+    bloodline.WalBatch.discard(move b)
+}

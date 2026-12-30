@@ -1,0 +1,5 @@
+namespace cf
+
+fn undeclared_crash() needs { bloodline.Net } fails { bloodline.Crash } {
+    bloodline.Net.send(1u8, [1u8])?
+}

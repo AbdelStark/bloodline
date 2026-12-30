@@ -1,0 +1,7 @@
+// expect: service_wiring
+// at: cf.host_clock
+namespace cf
+
+fn host_clock() -> u64 {
+    provide { std.sys.Clock.Live } { std.sys.Clock.now() }
+}

@@ -1,0 +1,6 @@
+namespace cf
+
+fn forges_batch() {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.discard(move b)
+}

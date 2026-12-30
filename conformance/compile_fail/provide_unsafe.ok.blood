@@ -1,0 +1,5 @@
+namespace cf
+
+fn uses_unsafe() {
+    let _ = 1u64
+}

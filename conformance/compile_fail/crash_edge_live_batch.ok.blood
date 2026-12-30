@@ -1,0 +1,12 @@
+namespace cf
+
+fn crash_edge() needs { bloodline.Net } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.Net.send(1u8, [1u8]) catch {
+        bloodline.Crash { node, incarnation } => {
+            bloodline.WalBatch.discard(move b)
+            fail bloodline.Crash { node, incarnation }
+        }
+    }
+    bloodline.WalBatch.discard(move b)
+}

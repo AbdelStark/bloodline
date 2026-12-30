@@ -1,0 +1,8 @@
+// expect: linear_not_consumed
+// at: cf.drops_staged
+namespace cf
+
+fn drops_staged(mut w: bloodline.Wal) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    let s = bloodline.WalBatch.stage(move b, mut w)?
+}

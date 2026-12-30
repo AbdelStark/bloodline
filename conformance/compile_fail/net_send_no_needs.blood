@@ -1,0 +1,7 @@
+// expect: service_wiring
+// at: cf.missing_needs_net
+namespace cf
+
+fn missing_needs_net() fails { bloodline.Crash } {
+    bloodline.Net.send(1u8, [1u8])?
+}
