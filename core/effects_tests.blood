@@ -1,0 +1,318 @@
+namespace bloodline
+
+priv struct MockState {
+    crash_at: u64,
+    op_count: u64,
+    dead: bool,
+    sent_count: u64,
+    write_count: u64,
+    fsync_count: u64,
+    timer_sets: u64,
+    timer_cancels: u64,
+    obs_count: u64,
+    rng_val: u64,
+    file_len: u64,
+}
+
+priv fn MockState.new(crash_at: u64) -> MockState {
+    MockState {
+        crash_at,
+        op_count: 0u64,
+        dead: false,
+        sent_count: 0u64,
+        write_count: 0u64,
+        fsync_count: 0u64,
+        timer_sets: 0u64,
+        timer_cancels: 0u64,
+        obs_count: 0u64,
+        rng_val: 7u64,
+        file_len: 0u64,
+    }
+}
+
+priv fn MockState.check_crash(mut s: MockState) -> bool {
+    if s.dead {
+        return true
+    }
+    if s.op_count == s.crash_at {
+        s.dead = true
+        return true
+    }
+    s.op_count += 1u64
+    false
+}
+
+priv layer MockNet(st: std.sync.Shared<std.sync.Mutex<MockState>>): Net {
+    fn send(to: NodeId, payload: [u8]) fails { Crash } {
+        let _ = to
+        let _ = payload
+        let crashed = std.sync.Shared.with_mutex<MockState, bool>(st) { mut s =>
+            if MockState.check_crash(mut s) {
+                true
+            } else {
+                s.sent_count += 1u64
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+}
+
+priv layer MockDisk(st: std.sync.Shared<std.sync.Mutex<MockState>>): Disk {
+    fn write(file: FileId, offset: u64, bytes: [u8]) fails { Crash } {
+        let _ = file
+        let end = offset + bytes.len()
+        let crashed = std.sync.Shared.with_mutex<MockState, bool>(st) { mut s =>
+            if MockState.check_crash(mut s) {
+                true
+            } else {
+                s.write_count += 1u64
+                if end > s.file_len {
+                    s.file_len = end
+                }
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn fsync(file: FileId) fails { Crash } {
+        let _ = file
+        let crashed = std.sync.Shared.with_mutex<MockState, bool>(st) { mut s =>
+            if MockState.check_crash(mut s) {
+                true
+            } else {
+                s.fsync_count += 1u64
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn read(file: FileId, offset: u64, len: u64) -> Vec<u8> {
+        let _ = file
+        let _ = offset
+        let _ = len
+        Vec.new<u8>()
+    }
+
+    fn size(file: FileId) -> u64 {
+        let _ = file
+        std.sync.Shared.with_mutex<MockState, u64>(st) { mut s => s.file_len }
+    }
+}
+
+priv layer MockClock(st: std.sync.Shared<std.sync.Mutex<MockState>>): Clock {
+    fn mono_us() -> u64 { 1_000u64 }
+    fn wall_us() -> u64 { 2_000u64 }
+    fn set_timer(timer: TimerId, delay_us: u64) {
+        let _ = timer
+        let _ = delay_us
+        std.sync.Shared.with_mutex<MockState, ()>(st) { mut s => s.timer_sets += 1u64 }
+    }
+    fn cancel_timer(timer: TimerId) {
+        let _ = timer
+        std.sync.Shared.with_mutex<MockState, ()>(st) { mut s => s.timer_cancels += 1u64 }
+    }
+}
+
+priv layer MockRng(st: std.sync.Shared<std.sync.Mutex<MockState>>): Rng {
+    fn next_u64() -> u64 {
+        std.sync.Shared.with_mutex<MockState, u64>(st) { mut s =>
+            s.rng_val += 1u64
+            s.rng_val
+        }
+    }
+    fn below(n: u64) -> u64 {
+        let v = std.sync.Shared.with_mutex<MockState, u64>(st) { mut s =>
+            s.rng_val += 1u64
+            s.rng_val
+        }
+        v % n
+    }
+}
+
+priv layer MockProbe(st: std.sync.Shared<std.sync.Mutex<MockState>>): Probe {
+    fn emit(o: Observation) {
+        let _ = o
+        std.sync.Shared.with_mutex<MockState, ()>(st) { mut s => s.obs_count += 1u64 }
+    }
+}
+
+@derive(Copy)
+priv struct ToyNodeState {
+    booted: bool,
+    crashes: u64,
+    handled: u64,
+}
+
+priv layer ToyProtocol(st: std.sync.Shared<std.sync.Mutex<ToyNodeState>>): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+        let _ = Disk.size(0u8)
+        let jitter = Rng.below(100u64)
+        Clock.set_timer(0u8, 1_000u64 + jitter)
+        std.sync.Shared.with_mutex<ToyNodeState, ()>(st) { mut s => s.booted = true }
+        Probe.emit(Observation.LeaderElected { term: 1u32 })
+    }
+
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = arg
+        let buf: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        Disk.write(0u8, 0u64, buf)?
+        Disk.fsync(0u8)?
+        Net.send(1u8, buf)?
+        Probe.emit(Observation.RequestAcked { id, index: 1u64 })
+        std.sync.Shared.with_mutex<ToyNodeState, ()>(st) { mut s => s.handled += 1u64 }
+    }
+
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+        let _ = Clock.wall_us()
+        let _ = Rng.next_u64()
+        std.sync.Shared.with_mutex<ToyNodeState, ()>(st) { mut s => s.handled += 1u64 }
+    }
+
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = Clock.mono_us()
+        Clock.cancel_timer(timer)
+        std.sync.Shared.with_mutex<ToyNodeState, ()>(st) { mut s => s.handled += 1u64 }
+    }
+
+    fn on_crash(node: NodeId) {
+        let _ = node
+        std.sync.Shared.with_mutex<ToyNodeState, ()>(st) { mut s =>
+            s.booted = false
+            s.crashes += 1u64
+        }
+    }
+}
+
+test "toy protocol compiles and runs against all five services" {
+    let mock = std.sync.Shared.new_mutex<MockState>(MockState.new(999u64))
+    let proto = std.sync.Shared.new_mutex<ToyNodeState>(ToyNodeState {
+        booted: false,
+        crashes: 0u64,
+        handled: 0u64,
+    })
+
+    provide {
+        MockNet(mock),
+        MockDisk(mock),
+        MockClock(mock),
+        MockRng(mock),
+        MockProbe(mock),
+        ToyProtocol(proto),
+    } {
+        let r_boot = try Protocol.boot(0u8)
+        assert r_boot is .Ok(_)
+        let r_req = try Protocol.on_request(0u8, 1u32, 42u64)
+        assert r_req is .Ok(_)
+        let msg: [u8; 2] = [9u8, 8u8]
+        let r_msg = try Protocol.on_message(0u8, 1u8, msg)
+        assert r_msg is .Ok(_)
+        let r_tmr = try Protocol.on_timer(0u8, 0u8)
+        assert r_tmr is .Ok(_)
+        Protocol.on_crash(0u8)
+    }
+
+    let (writes, fsyncs, sends, tsets, tcancels, obs, flen) =
+        std.sync.Shared.with_mutex<MockState, (u64, u64, u64, u64, u64, u64, u64)>(mock) { mut s =>
+            (s.write_count, s.fsync_count, s.sent_count, s.timer_sets, s.timer_cancels, s.obs_count, s.file_len)
+        }
+    assert writes == 1u64
+    assert fsyncs == 1u64
+    assert sends == 1u64
+    assert tsets == 1u64
+    assert tcancels == 1u64
+    assert obs == 2u64
+    assert flen == 4u64
+
+    let ps = std.sync.Shared.with_mutex<ToyNodeState, ToyNodeState>(proto) { mut s => s }
+    assert !ps.booted
+    assert ps.crashes == 1u64
+    assert ps.handled == 3u64
+    std.sync.Shared.release_mutex<MockState>(move mock)
+    std.sync.Shared.release_mutex<ToyNodeState>(move proto)
+}
+
+test "crash at each visible operation satisfies INV-BEFORE, INV-DEAD, and INV-ONCE" {
+    for k in 0u64..3u64 {
+        let mock = std.sync.Shared.new_mutex<MockState>(MockState.new(k))
+        let proto = std.sync.Shared.new_mutex<ToyNodeState>(ToyNodeState {
+            booted: false,
+            crashes: 0u64,
+            handled: 0u64,
+        })
+
+        provide {
+            MockNet(mock),
+            MockDisk(mock),
+            MockClock(mock),
+            MockRng(mock),
+            MockProbe(mock),
+            ToyProtocol(proto),
+        } {
+            let r_boot = try Protocol.boot(0u8)
+            assert r_boot is .Ok(_)
+            let r_req = try Protocol.on_request(0u8, 1u32, 99u64)
+            assert r_req is .Err(_)
+
+            // INV-DEAD: subsequent visible operations also fail and have no effect.
+            let extra: [u8; 1] = [0u8]
+            let r_after = try Net.send(1u8, extra)
+            assert r_after is .Err(_)
+
+            // INV-ONCE: on_crash cleans up volatile state without failing.
+            Protocol.on_crash(0u8)
+        }
+
+        let (writes, fsyncs, sends) = std.sync.Shared.with_mutex<MockState, (u64, u64, u64)>(mock) { mut s =>
+            (s.write_count, s.fsync_count, s.sent_count)
+        }
+        if k == 0u64 {
+            assert writes == 0u64 && fsyncs == 0u64 && sends == 0u64
+        } else if k == 1u64 {
+            assert writes == 1u64 && fsyncs == 0u64 && sends == 0u64
+        } else {
+            assert writes == 1u64 && fsyncs == 1u64 && sends == 0u64
+        }
+
+        let crashes = std.sync.Shared.with_mutex<ToyNodeState, u64>(proto) { mut s => s.crashes }
+        assert crashes == 1u64
+        std.sync.Shared.release_mutex<MockState>(move mock)
+        std.sync.Shared.release_mutex<ToyNodeState>(move proto)
+    }
+}
+
+test "all nine Observation variants construct and compare" {
+    let o1 = Observation.LeaderElected { term: 1u32 }
+    let o2 = Observation.SteppedDown { term: 1u32 }
+    let o3 = Observation.EntryAppended { term: 1u32, index: 1u64, digest: 10u64 }
+    let o4 = Observation.LogTruncated { from: 1u64 }
+    let o5 = Observation.EntryCommitted { term: 1u32, index: 1u64, digest: 10u64 }
+    let o6 = Observation.RequestAcked { id: 1u32, index: 1u64 }
+    let o7 = Observation.ReadServed { id: 2u32, applied: 1u64 }
+    let o8 = Observation.IndexIssued { id: 3u32, index: 0u64 }
+    let o9 = Observation.StatelessSigned { id: 4u32 }
+
+    assert o1 == Observation.LeaderElected { term: 1u32 }
+    assert o1 != o2
+    assert o3 == Observation.EntryAppended { term: 1u32, index: 1u64, digest: 10u64 }
+    assert o4 == Observation.LogTruncated { from: 1u64 }
+    assert o5 == Observation.EntryCommitted { term: 1u32, index: 1u64, digest: 10u64 }
+    assert o6 == Observation.RequestAcked { id: 1u32, index: 1u64 }
+    assert o7 == Observation.ReadServed { id: 2u32, applied: 1u64 }
+    assert o8 == Observation.IndexIssued { id: 3u32, index: 0u64 }
+    assert o9 == Observation.StatelessSigned { id: 4u32 }
+}
