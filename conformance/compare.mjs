@@ -51,8 +51,102 @@ const RECORD_KIND_NAMES = Object.freeze({
   16: 'End',
 });
 
-const SUPPORTED_ENGINES = new Set(['lean', 'native']);
+const SUPPORTED_ENGINES = new Set(['lean', 'native', 'wasm']);
 const SUPPORTED_PROTOCOLS = new Set(['echo', 'raft', 'vein']);
+const WASM_INITIAL_OUT_BYTES = 4 * 1024 * 1024;
+
+function buildWasmEnv() {
+  const env = { ...process.env };
+  const extraPaths = [];
+  for (const dir of [
+    '/opt/homebrew/opt/llvm/bin',
+    '/opt/homebrew/opt/lld/bin',
+    '/usr/lib/llvm-18/bin',
+  ]) {
+    if (fs.existsSync(dir)) {
+      extraPaths.push(dir);
+    }
+  }
+  if (extraPaths.length > 0) {
+    env.PATH = `${extraPaths.join(path.delimiter)}${path.delimiter}${env.PATH ?? ''}`;
+  }
+  return env;
+}
+
+/**
+ * Create a reusable WebAssembly runner for `bl_run`.
+ * Reuses one compiled `WebAssembly.Module` and active instance across runs,
+ * and discards the instance after any trap so the next run gets a fresh instance.
+ */
+export async function createWasmRunner(wasmBytes) {
+  const mod = await WebAssembly.compile(wasmBytes);
+  let instance = null;
+
+  function ensureInstance() {
+    if (!instance) {
+      instance = new WebAssembly.Instance(mod, {});
+      instance.exports.__wasm_call_ctors?.();
+    }
+    return instance.exports;
+  }
+
+  return {
+    run(row) {
+      const cfgBytes = Buffer.from(encodeSharedConfig(row), 'base64url');
+      if (cfgBytes.length !== 80) {
+        throw new Error(`wasm runner expected 80-byte config, got ${cfgBytes.length}`);
+      }
+      const seed = BigInt(row.seed);
+      const exports = ensureInstance();
+
+      let cfgPtr = 0;
+      let outPtr = 0;
+      let outCap = WASM_INITIAL_OUT_BYTES;
+
+      try {
+        cfgPtr = exports.blood_alloc(80, 16) >>> 0;
+        if (cfgPtr === 0) throw new Error('wasm blood_alloc(80, 16) returned null');
+        new Uint8Array(exports.memory.buffer, cfgPtr, 80).set(cfgBytes);
+
+        outPtr = exports.blood_alloc(outCap, 16) >>> 0;
+        if (outPtr === 0) throw new Error(`wasm blood_alloc(${outCap}, 16) returned null`);
+
+        let packed = BigInt.asUintN(64, exports.bl_run(seed, cfgPtr, 80, outPtr, outCap));
+        let status = Number(packed >> 32n);
+        let length = Number(packed & 0xffffffffn);
+
+        if (status === 2) {
+          exports.blood_free(outPtr, outCap);
+          outPtr = 0;
+          outCap = length;
+          outPtr = exports.blood_alloc(outCap, 16) >>> 0;
+          if (outPtr === 0) throw new Error(`wasm blood_alloc(${outCap}, 16) returned null`);
+          packed = BigInt.asUintN(64, exports.bl_run(seed, cfgPtr, 80, outPtr, outCap));
+          status = Number(packed >> 32n);
+          length = Number(packed & 0xffffffffn);
+        }
+
+        if (status !== 0) {
+          throw new Error(`wasm bl_run failed (status=${status}, len=${length})`);
+        }
+
+        return Buffer.from(new Uint8Array(exports.memory.buffer, outPtr, length));
+      } catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+          // Discard trapped instance per RFC-0014 so subsequent runs instantiate cleanly.
+          instance = null;
+          throw new Error(`wasm trap: ${err.message}`);
+        }
+        throw err;
+      } finally {
+        if (instance) {
+          if (outPtr !== 0) exports.blood_free(outPtr, outCap);
+          if (cfgPtr !== 0) exports.blood_free(cfgPtr, 80);
+        }
+      }
+    },
+  };
+}
 
 /**
  * Compute RFC-0006 64-bit FNV-1a trace hash as 16 lowercase hex digits.
@@ -239,7 +333,13 @@ export function formatDivergenceReport(key, diff, { nameA = 'lean', nameB = 'nat
  * Execute one engine (`lean` or `native`) for a single run and return its raw log Buffer.
  * Any crash or unexpected exit code throws an Error (never skipped).
  */
-export async function runEngineLog(engine, row, { specBin, nativeBin, tmpDir }) {
+export async function runEngineLog(engine, row, { specBin, nativeBin, wasmRunner, tmpDir }) {
+  if (engine === 'wasm') {
+    if (!wasmRunner) {
+      throw new Error('wasm engine requested without a compiled wasmRunner');
+    }
+    return wasmRunner.run(row);
+  }
   const configB64 = encodeSharedConfig(row);
   const safeKey = `${row.profile}_${row.protocol}_${row.nodes}_${row.bug}_${row.seed}`;
   const outFile = path.join(tmpDir, `${engine}_${safeKey}.log`);
@@ -358,15 +458,24 @@ export async function compareRuns(
         }
       }
 
-      if (!runFailed && goldenMap && goldenMap.has(key)) {
-        const expectedHash = goldenMap.get(key).traceHash;
-        const actualHash = fnv1a64Hex(baseLog);
-        if (actualHash !== expectedHash) {
+      if (!runFailed && goldenMap) {
+        if (goldenMap.has(key)) {
+          const expectedHash = goldenMap.get(key).traceHash;
+          const actualHash = fnv1a64Hex(baseLog);
+          if (actualHash !== expectedHash) {
+            runFailed = true;
+            failures.push({
+              key,
+              kind: 'golden_mismatch',
+              message: `GOLDEN MISMATCH [${key}]: ${baseEngine} hash ${actualHash} != golden.tsv ${expectedHash}`,
+            });
+          }
+        } else if (engines.length === 1) {
           runFailed = true;
           failures.push({
             key,
-            kind: 'golden_mismatch',
-            message: `GOLDEN MISMATCH [${key}]: ${baseEngine} hash ${actualHash} != golden.tsv ${expectedHash}`,
+            kind: 'golden_missing',
+            message: `GOLDEN MISSING [${key}]: no golden.tsv entry for single-engine check`,
           });
         }
       }
@@ -396,6 +505,7 @@ export function parseCliArgs(argv) {
     jobs: Math.max(1, Math.min(8, os.cpus().length)),
     specBin: null,
     nativeBin: null,
+    wasmBin: null,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -404,11 +514,11 @@ export function parseCliArgs(argv) {
       const raw = argv[++i] ?? '';
       const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
       if (list.length === 0) {
-        throw new Error('--engines requires a non-empty comma-separated list (lean, native)');
+        throw new Error('--engines requires a non-empty comma-separated list (lean, native, wasm)');
       }
       for (const eng of list) {
         if (!SUPPORTED_ENGINES.has(eng)) {
-          throw new Error(`unsupported engine '${eng}' (expected: lean, native)`);
+          throw new Error(`unsupported engine '${eng}' (expected: lean, native, wasm)`);
         }
       }
       opts.engines = list;
@@ -436,6 +546,8 @@ export function parseCliArgs(argv) {
       opts.specBin = path.resolve(argv[++i] ?? '');
     } else if (arg === '--native-bin') {
       opts.nativeBin = path.resolve(argv[++i] ?? '');
+    } else if (arg === '--wasm-bin') {
+      opts.wasmBin = path.resolve(argv[++i] ?? '');
     } else {
       throw new Error(`unknown argument '${arg}'`);
     }
@@ -497,6 +609,8 @@ async function main() {
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodline-compare-'));
   let nativeBin = opts.nativeBin;
+  let wasmBin = opts.wasmBin;
+  let wasmRunner = null;
 
   try {
     if (opts.engines.includes('native') && !nativeBin) {
@@ -508,12 +622,25 @@ async function main() {
       });
     }
 
+    if (opts.engines.includes('wasm')) {
+      if (!wasmBin) {
+        const bloodBin = resolveBloodBin();
+        wasmBin = path.join(tmpDir, 'bloodline.wasm');
+        await execFileAsync(
+          bloodBin,
+          ['build', 'bloodline_wasm', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', wasmBin],
+          { cwd: repoRoot, env: buildWasmEnv(), maxBuffer: 16 * 1024 * 1024 },
+        );
+      }
+      wasmRunner = await createWasmRunner(fs.readFileSync(wasmBin));
+    }
+
     const startMs = Date.now();
     const summary = await compareRuns(runs, {
       engines: opts.engines,
       goldenMap,
       jobs: opts.jobs,
-      runEngineFn: (eng, row) => runEngineLog(eng, row, { specBin, nativeBin, tmpDir }),
+      runEngineFn: (eng, row) => runEngineLog(eng, row, { specBin, nativeBin, wasmRunner, tmpDir }),
     });
     const elapsedMs = Date.now() - startMs;
 

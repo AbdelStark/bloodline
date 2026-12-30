@@ -134,11 +134,64 @@ test('compareRuns passes identical logs and catches golden hash mismatch', async
   assert.equal(badRes.failures[0].kind, 'golden_mismatch');
 });
 
+test('compareRuns detects a modified wasm engine log and supports single-engine golden check', async () => {
+  const log = makeSyntheticLog(10);
+  const hash = fnv1a64Hex(log);
+  const runs = [{ profile: 'default', protocol: 'echo', nodes: 3, bug: 'none', seed: '1' }];
+  const key = 'default\techo\t3\tnone\t1';
+
+  // 3-engine pass when lean, native, and wasm produce identical logs.
+  const ok3 = await compareRuns(runs, {
+    engines: ['lean', 'native', 'wasm'],
+    goldenMap: new Map([[key, { traceHash: hash }]]),
+    runEngineFn: async () => Buffer.from(log),
+  });
+  assert.equal(ok3.passed, 1);
+  assert.equal(ok3.failures.length, 0);
+
+  // Modified wasm engine (1-byte flip in record 6, field `a`) is reported as divergent.
+  const modifiedWasm = Buffer.from(log);
+  modifiedWasm[96 + 6 * 32 + 16] ^= 0x01;
+  const badWasm = await compareRuns(runs, {
+    engines: ['lean', 'native', 'wasm'],
+    goldenMap: new Map([[key, { traceHash: hash }]]),
+    runEngineFn: async (eng) => (eng === 'wasm' ? modifiedWasm : Buffer.from(log)),
+  });
+  assert.equal(badWasm.passed, 0);
+  assert.equal(badWasm.failures.length, 1);
+  assert.equal(badWasm.failures[0].kind, 'divergence');
+  assert.equal(badWasm.failures[0].diff.eventIndex, 6);
+  assert.equal(badWasm.failures[0].diff.field, 'a');
+  assert.match(badWasm.failures[0].message, /wasm\s*:/);
+
+  // Single-engine native golden check fails if key is missing from golden.tsv.
+  const missingGolden = await compareRuns(runs, {
+    engines: ['native'],
+    goldenMap: new Map(),
+    runEngineFn: async () => Buffer.from(log),
+  });
+  assert.equal(missingGolden.passed, 0);
+  assert.equal(missingGolden.failures.length, 1);
+  assert.equal(missingGolden.failures[0].kind, 'golden_missing');
+});
+
 test('parseCliArgs validates engines, protocol, and flags', () => {
-  const opts = parseCliArgs(['--engines', 'lean,native', '--set', 'shared', '--protocol', 'echo', '--jobs', '4']);
-  assert.deepEqual(opts.engines, ['lean', 'native']);
+  const opts = parseCliArgs([
+    '--engines',
+    'lean,native,wasm',
+    '--set',
+    'shared',
+    '--protocol',
+    'echo',
+    '--jobs',
+    '4',
+    '--wasm-bin',
+    '/tmp/bloodline.wasm',
+  ]);
+  assert.deepEqual(opts.engines, ['lean', 'native', 'wasm']);
   assert.equal(opts.protocol, 'echo');
   assert.equal(opts.jobs, 4);
+  assert.ok(opts.wasmBin.endsWith('bloodline.wasm'));
 
   assert.throws(() => parseCliArgs(['--engines', 'bogus']), /unsupported engine/);
   assert.throws(() => parseCliArgs(['--protocol', 'bogus']), /unsupported protocol/);
