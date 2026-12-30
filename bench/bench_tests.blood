@@ -1,0 +1,108 @@
+namespace bloodline_bench
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < 0.000_001f64
+}
+
+test "compute_quartiles matches linear interpolation on odd, even, equal, and single vectors" {
+    // Odd count (5): [10, 20, 30, 40, 50] -> Q1=20, median=30, Q3=40.
+    let odd: [f64; 5] = [40.0f64, 10.0f64, 50.0f64, 20.0f64, 30.0f64]
+    let q_odd = compute_quartiles(odd)
+    assert approx_eq(q_odd.q1, 20.0f64)
+    assert approx_eq(q_odd.median, 30.0f64)
+    assert approx_eq(q_odd.q3, 40.0f64)
+
+    // Even count (4): [10, 20, 30, 40] -> pos(0.25)=0.75 => 17.5, pos(0.5)=1.5 => 25, pos(0.75)=2.25 => 32.5.
+    let even: [f64; 4] = [30.0f64, 10.0f64, 40.0f64, 20.0f64]
+    let q_even = compute_quartiles(even)
+    assert approx_eq(q_even.q1, 17.5f64)
+    assert approx_eq(q_even.median, 25.0f64)
+    assert approx_eq(q_even.q3, 32.5f64)
+
+    // Equal values: [7, 7, 7, 7] -> all 7.
+    let eq_v: [f64; 4] = [7.0f64, 7.0f64, 7.0f64, 7.0f64]
+    let q_eq = compute_quartiles(eq_v)
+    assert approx_eq(q_eq.q1, 7.0f64)
+    assert approx_eq(q_eq.median, 7.0f64)
+    assert approx_eq(q_eq.q3, 7.0f64)
+
+    // Single value: [42] -> all 42.
+    let single: [f64; 1] = [42.0f64]
+    let q_single = compute_quartiles(single)
+    assert approx_eq(q_single.q1, 42.0f64)
+    assert approx_eq(q_single.median, 42.0f64)
+    assert approx_eq(q_single.q3, 42.0f64)
+}
+
+test "two consecutive benchmark runs produce equal trace_hash values" {
+    let cfg = bloodline.Config.profile(.Raft, .Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 200u32
+
+    let r1 = match try run_sim_workload("raft3-calm", cfg, 2u64, 0u64, 1u64) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let r2 = match try run_sim_workload("raft3-calm", cfg, 2u64, 0u64, 1u64) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert r1.len() == 3u64
+    assert r2.len() == 3u64
+    assert r1[0].trace_hash == r2[0].trace_hash
+    assert r1[0].trace_hash != 0u64
+}
+
+test "a simulation workload that violates fails the benchmark" {
+    // AckBeforeFsync on storm profile fails within seeds 1..=6.
+    let cfg = bloodline.Config.profile(.Raft, .Storm)
+    cfg.nodes = 3u8
+    cfg.max_events = 5_000u32
+    cfg.bug = 2u8
+
+    match try run_sim_workload("raft3-buggy", cfg, 6u64, 0u64, 1u64) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("violated"),
+    }
+}
+
+test "encode_bench_json produces valid bloodline.bench/1 document without host or user fields" {
+    let runner = RunnerInfo {
+        os: "linux",
+        arch: "x86_64",
+        cpu: "generic",
+        cores: 4u64,
+        ci: true,
+    }
+    let entries = Vec.new<BenchEntry>()
+    entries.push(BenchEntry {
+        workload: "raft3-default",
+        target: "native",
+        metric: "events_per_sec",
+        unit: "1/s",
+        samples: 15u64,
+        median: 500_000.0f64,
+        q1: 480_000.0f64,
+        q3: 520_000.0f64,
+        trace_hash: 0x0123_4567_89ab_cdefu64,
+    })
+    let json = encode_bench_json(
+        "0123456789abcdef0123456789abcdef01234567",
+        "2026-12-30T12:00:00Z",
+        runner,
+        entries,
+    )
+    assert json.contains("\"schema\": \"bloodline.bench/1\"")
+    assert json.contains("\"engine_version\": \"0.1.0\"")
+    assert json.contains("\"toolchain\": \"0.0.28\"")
+    assert json.contains("\"trace_hash\": \"0123456789abcdef\"")
+    assert !json.contains("hostname")
+    assert !json.contains("username")
+}

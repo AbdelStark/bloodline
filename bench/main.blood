@@ -1,0 +1,616 @@
+namespace bloodline_bench
+
+pub const BENCH_SCHEMA: str = "bloodline.bench/1"
+pub const ENGINE_VERSION: str = "0.1.0"
+pub const TOOLCHAIN_VERSION: str = "0.0.28"
+
+priv const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037u64
+priv const FNV1A_PRIME: u64 = 1099511628211u64
+
+@derive(Copy, Eq, Show)
+pub struct Quartiles {
+    q1: f64,
+    median: f64,
+    q3: f64,
+}
+
+@derive(Eq, Show)
+pub struct BenchError {
+    message: str,
+}
+
+@derive(Eq, Show)
+pub struct BenchEntry {
+    workload: str,
+    target: str,
+    metric: str,
+    unit: str,
+    samples: u64,
+    median: f64,
+    q1: f64,
+    q3: f64,
+    trace_hash: u64,
+}
+
+@derive(Eq, Show)
+pub struct RunnerInfo {
+    os: str,
+    arch: str,
+    cpu: str,
+    cores: u64,
+    ci: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BenchOptions {
+    samples: u64,
+    warmup: u64,
+    sim_events: u32,
+    sim_seeds: u64,
+    shrink_events: u32,
+    include_shrink: bool,
+}
+
+pub fn BenchOptions.default() -> BenchOptions {
+    BenchOptions {
+        samples: 15u64,
+        warmup: 3u64,
+        sim_events: 200_000u32,
+        sim_seeds: 10u64,
+        shrink_events: 20_000u32,
+        include_shrink: true,
+    }
+}
+
+/// FNV-1a 64-bit over per-seed trace hashes in order (little-endian 8 bytes each, RFC-0015).
+pub fn combine_trace_hashes(hashes: [u64]) -> u64 {
+    let h = FNV1A_OFFSET_BASIS
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        let v = hashes[i]
+        let b: u64 = 0u64
+        while b < 8u64 {
+            let byte = (v >> (b * 8u64)) & 0xFFu64
+            h = (h ^ byte).wrapping_mul(FNV1A_PRIME)
+            b += 1u64
+        }
+        i += 1u64
+    }
+    h
+}
+
+priv fn sort_f64(raw: [f64]) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1u64
+    }
+    // Insertion sort (n <= 100 in benchmark samples).
+    let j: u64 = 1u64
+    while j < out.len() {
+        let key = out[j]
+        let k = j
+        while k > 0u64 && out[k - 1u64] > key {
+            out[k] = out[k - 1u64]
+            k -= 1u64
+        }
+        out[k] = key
+        j += 1u64
+    }
+    out
+}
+
+priv fn lerp_quantile(sorted: [f64], p: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    if n == 1u64 {
+        return sorted[0]
+    }
+    let pos = p * (n - 1u64).to_f64()
+    let lo = pos.to_u64()
+    let hi = if lo + 1u64 < n { lo + 1u64 } else { n - 1u64 }
+    let frac = pos - lo.to_f64()
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Linear-interpolated quartiles (Q1 = 0.25, median = 0.50, Q3 = 0.75) per RFC-0015.
+pub fn compute_quartiles(samples: [f64]) -> Quartiles {
+    let sorted = sort_f64(samples)
+    Quartiles {
+        q1: lerp_quantile(sorted, 0.25f64),
+        median: lerp_quantile(sorted, 0.50f64),
+        q3: lerp_quantile(sorted, 0.75f64),
+    }
+}
+
+/// Run one simulation workload (`keep_log = false`, single-threaded) and fail if any seed violates.
+pub fn run_sim_workload(
+    id: str,
+    cfg: bloodline.Config,
+    seed_count: u64,
+    warmup: u64,
+    samples: u64,
+) -> Vec<BenchEntry> fails { BenchError } {
+    let eps_samples = Vec.new<f64>()
+    let hrs_samples = Vec.new<f64>()
+    let mem_samples = Vec.new<f64>()
+    let expected_hash = Option.None<u64>
+
+    let total_passes = warmup + samples
+    let pass: u64 = 0u64
+    while pass < total_passes {
+        let hashes = Vec.new<u64>()
+        let total_steps: u64 = 0u64
+        let total_virtual_us: u64 = 0u64
+        let peak_heap: u64 = 0u64
+
+        let t0 = std.perf.now_ns()
+        let seed: u64 = 1u64
+        while seed <= seed_count {
+            let res = match try bloodline_examples.run_protocol(cfg, seed, bloodline.FaultFilter.All, false) {
+                .Ok(r) => r,
+                .Err(err) => match err {
+                    .NotAvailable { protocol } => fail BenchError {
+                        message: "workload '${id}': protocol ${protocol} not available",
+                    },
+                },
+            }
+            if res.violation is .Some(v) {
+                fail BenchError {
+                    message: "workload '${id}' violated on seed ${seed} (kind=${bloodline.ViolationKind.code(v.kind)})",
+                }
+            }
+            let h_now = match std.perf.rss_bytes() {
+                .Some(b) => b,
+                .None => 0u64,
+            }
+            if h_now > peak_heap {
+                peak_heap = h_now
+            }
+            total_steps += res.steps
+            total_virtual_us += res.virtual_us
+            hashes.push(res.trace_hash)
+            seed += 1u64
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let wall_s = if elapsed_ns > 0u64 {
+            elapsed_ns.to_f64() / 1_000_000_000.0f64
+        } else {
+            0.000_000_001f64
+        }
+        let combined = combine_trace_hashes(hashes)
+        match expected_hash {
+            .None => {
+                expected_hash = Option.Some(combined)
+            },
+            .Some(prev) => {
+                if prev != combined {
+                    fail BenchError {
+                        message: "workload '${id}' trace_hash mismatch across samples",
+                    }
+                }
+            },
+        }
+
+        if pass >= warmup {
+            eps_samples.push(total_steps.to_f64() / wall_s)
+            let sim_hours = total_virtual_us.to_f64() / 3_600_000_000.0f64
+            hrs_samples.push(sim_hours / wall_s)
+            let nodes_f = if cfg.nodes > 0u8 { cfg.nodes.to_f64() } else { 1.0f64 }
+            mem_samples.push(peak_heap.to_f64() / nodes_f)
+        }
+        pass += 1u64
+    }
+
+    let final_hash = match expected_hash {
+        .Some(h) => h,
+        .None => 0u64,
+    }
+    let eps_q = compute_quartiles(eps_samples)
+    let hrs_q = compute_quartiles(hrs_samples)
+    let mem_q = compute_quartiles(mem_samples)
+
+    let out = Vec.new<BenchEntry>()
+    out.push(BenchEntry {
+        workload: id.clone(),
+        target: "native",
+        metric: "events_per_sec",
+        unit: "1/s",
+        samples,
+        median: eps_q.median,
+        q1: eps_q.q1,
+        q3: eps_q.q3,
+        trace_hash: final_hash,
+    })
+    out.push(BenchEntry {
+        workload: id.clone(),
+        target: "native",
+        metric: "sim_hours_per_sec",
+        unit: "h/s",
+        samples,
+        median: hrs_q.median,
+        q1: hrs_q.q1,
+        q3: hrs_q.q3,
+        trace_hash: final_hash,
+    })
+    out.push(BenchEntry {
+        workload: id.clone(),
+        target: "native",
+        metric: "peak_heap_bytes_per_node",
+        unit: "B",
+        samples,
+        median: mem_q.median,
+        q1: mem_q.q1,
+        q3: mem_q.q3,
+        trace_hash: final_hash,
+    })
+    out
+}
+
+/// Run one shrink workload (`keep_log = false`, single-threaded) and measure `shrink_ms`.
+pub fn run_shrink_workload(
+    id: str,
+    cfg: bloodline.Config,
+    seed: u64,
+    warmup: u64,
+    samples: u64,
+) -> BenchEntry fails { BenchError } {
+    let ms_samples = Vec.new<f64>()
+    let expected_hash = Option.None<u64>
+
+    let total_passes = warmup + samples
+    let pass: u64 = 0u64
+    while pass < total_passes {
+        let t0 = std.perf.now_ns()
+        let shrunk = match try bloodline.shrink(
+            cfg,
+            seed,
+            bloodline.ShrinkOptions.default(),
+            { c, filter =>
+                match try bloodline_examples.run_protocol(c, seed, filter, false) {
+                    .Ok(r) => r,
+                    .Err(err) => match err {
+                        .NotAvailable { protocol: _ } => bloodline.RunResult {
+                            violation: Option.None<bloodline.Violation>,
+                            end: bloodline.EndReason.Budget,
+                            steps: 0u64,
+                            records: 0u64,
+                            virtual_us: 0u64,
+                            faults: Vec.new<bloodline.FiredFault>(),
+                            trace_hash: 0u64,
+                            log: Vec.new<u8>(),
+                        },
+                    },
+                }
+            },
+        ) {
+            .Ok(r) => r,
+            .Err(err) => match err {
+                .NoViolation => fail BenchError {
+                    message: "shrink workload '${id}' seed ${seed} produced no violation",
+                },
+                .Unstable => fail BenchError {
+                    message: "shrink workload '${id}' seed ${seed} was unstable",
+                },
+            },
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0f64
+
+        let verify_res = match try bloodline_examples.run_protocol(
+            cfg,
+            seed,
+            bloodline.FaultFilter.Only { ids: shrunk.faults },
+            false,
+        ) {
+            .Ok(r) => r,
+            .Err(err) => match err {
+                .NotAvailable { protocol } => fail BenchError {
+                    message: "shrink workload '${id}': protocol ${protocol} not available",
+                },
+            },
+        }
+        let one_hash = Vec.new<u64>()
+        one_hash.push(verify_res.trace_hash)
+        let combined = combine_trace_hashes(one_hash)
+        match expected_hash {
+            .None => {
+                expected_hash = Option.Some(combined)
+            },
+            .Some(prev) => {
+                if prev != combined {
+                    fail BenchError {
+                        message: "shrink workload '${id}' trace_hash mismatch across samples",
+                    }
+                }
+            },
+        }
+
+        if pass >= warmup {
+            ms_samples.push(elapsed_ms)
+        }
+        pass += 1u64
+    }
+
+    let final_hash = match expected_hash {
+        .Some(h) => h,
+        .None => 0u64,
+    }
+    let q = compute_quartiles(ms_samples)
+    BenchEntry {
+        workload: id.clone(),
+        target: "native",
+        metric: "shrink_ms",
+        unit: "ms",
+        samples,
+        median: q.median,
+        q1: q.q1,
+        q3: q.q3,
+        trace_hash: final_hash,
+    }
+}
+
+priv fn escape_json(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out = "${out}\\\""
+        } else if b == 92u8 {
+            out = "${out}\\\\"
+        } else if b == 10u8 {
+            out = "${out}\\n"
+        } else if b == 13u8 {
+            out = "${out}\\r"
+        } else if b == 9u8 {
+            out = "${out}\\t"
+        } else {
+            let one = Vec.new<u8>()
+            one.push(b)
+            let ch = match try std.text.from_utf8(one) {
+                .Ok(t) => t,
+                .Err(_) => "",
+            }
+            out = "${out}${ch}"
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fmt_f64_2(v: f64) -> str {
+    if v <= 0.0f64 {
+        return "0"
+    }
+    let scaled = (v * 100.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac == 0u64 {
+        "${whole}"
+    } else if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Format a `bloodline.bench/1` JSON document (RFC-0015, zero hostname or username per RED-4).
+pub fn encode_bench_json(
+    commit: str,
+    timestamp: str,
+    runner: RunnerInfo,
+    results: [BenchEntry],
+) -> str {
+    let ci_s = if runner.ci { "true" } else { "false" }
+    let header = "{\n  \"schema\": \"${BENCH_SCHEMA}\",\n  \"engine_version\": \"${ENGINE_VERSION}\",\n  \"commit\": \"${escape_json(commit)}\",\n  \"toolchain\": \"${TOOLCHAIN_VERSION}\",\n  \"timestamp\": \"${escape_json(timestamp)}\",\n  \"runner\": { \"os\": \"${escape_json(runner.os)}\", \"arch\": \"${escape_json(runner.arch)}\", \"cpu\": \"${escape_json(runner.cpu)}\", \"cores\": ${runner.cores}, \"ci\": ${ci_s} },\n  \"results\": [\n"
+    let body = ""
+    let i: u64 = 0u64
+    while i < results.len() {
+        let e = results[i]
+        let sep = if i + 1u64 < results.len() { "," } else { "" }
+        let line = "    { \"workload\": \"${escape_json(e.workload)}\", \"target\": \"${escape_json(e.target)}\", \"metric\": \"${escape_json(e.metric)}\", \"unit\": \"${escape_json(e.unit)}\", \"samples\": ${e.samples}, \"median\": ${fmt_f64_2(e.median)}, \"q1\": ${fmt_f64_2(e.q1)}, \"q3\": ${fmt_f64_2(e.q3)}, \"trace_hash\": \"${bloodline.hex64(e.trace_hash)}\" }${sep}\n"
+        body = "${body}${line}"
+        i += 1u64
+    }
+    "${header}${body}  ]\n}\n"
+}
+
+priv fn parse_u64_arg(raw: str, flag: str) -> u64 fails { BenchError } {
+    if raw.len() == 0u64 {
+        fail BenchError { message: "empty integer for ${flag}" }
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail BenchError { message: "invalid integer '${raw}' for ${flag}" }
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    val
+}
+
+priv fn clone_entry(e: BenchEntry) -> BenchEntry {
+    BenchEntry {
+        workload: e.workload.clone(),
+        target: e.target.clone(),
+        metric: e.metric.clone(),
+        unit: e.unit.clone(),
+        samples: e.samples,
+        median: e.median,
+        q1: e.q1,
+        q3: e.q3,
+        trace_hash: e.trace_hash,
+    }
+}
+
+priv fn run_all_native(opts: BenchOptions) -> Vec<BenchEntry> fails { BenchError } {
+    let all = Vec.new<BenchEntry>()
+
+    // 1. raft3-calm
+    let c1 = bloodline.Config.profile(.Raft, .Calm)
+    c1.nodes = 3u8
+    c1.max_events = opts.sim_events
+    let r1 = run_sim_workload("raft3-calm", c1, opts.sim_seeds, opts.warmup, opts.samples)?
+    let i1: u64 = 0u64
+    while i1 < r1.len() { all.push(clone_entry(r1[i1])); i1 += 1u64 }
+
+    // 2. raft3-default
+    let c2 = bloodline.Config.profile(.Raft, .Default)
+    c2.nodes = 3u8
+    c2.max_events = opts.sim_events
+    let r2 = run_sim_workload("raft3-default", c2, opts.sim_seeds, opts.warmup, opts.samples)?
+    let i2: u64 = 0u64
+    while i2 < r2.len() { all.push(clone_entry(r2[i2])); i2 += 1u64 }
+
+    // 3. raft5-storm
+    let c3 = bloodline.Config.profile(.Raft, .Storm)
+    c3.nodes = 5u8
+    c3.max_events = opts.sim_events
+    let r3 = run_sim_workload("raft5-storm", c3, opts.sim_seeds, opts.warmup, opts.samples)?
+    let i3: u64 = 0u64
+    while i3 < r3.len() { all.push(clone_entry(r3[i3])); i3 += 1u64 }
+
+    // 4. vein1-storm
+    let c4 = bloodline.Config.profile(.Vein, .Storm)
+    c4.nodes = 1u8
+    c4.max_events = opts.sim_events
+    let r4 = run_sim_workload("vein1-storm", c4, opts.sim_seeds, opts.warmup, opts.samples)?
+    let i4: u64 = 0u64
+    while i4 < r4.len() { all.push(clone_entry(r4[i4])); i4 += 1u64 }
+
+    if opts.include_shrink {
+        // 5. shrink-vote-amnesia (default profile golden seed 37393)
+        let c5 = bloodline.Config.profile(.Raft, .Default)
+        c5.nodes = 3u8
+        c5.max_events = opts.shrink_events
+        c5.bug = 1u8
+        let r5 = run_shrink_workload("shrink-vote-amnesia", c5, 37393u64, opts.warmup, opts.samples)?
+        all.push(r5)
+
+        // 6. shrink-ack-before-fsync (default profile golden seed 6)
+        let c6 = bloodline.Config.profile(.Raft, .Default)
+        c6.nodes = 3u8
+        c6.max_events = opts.shrink_events
+        c6.bug = 2u8
+        let r6 = run_shrink_workload("shrink-ack-before-fsync", c6, 6u64, opts.warmup, opts.samples)?
+        all.push(r6)
+    }
+
+    all
+}
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("error: ${msg}\n")
+    match try std.sys.Stdio.write_err_bytes(bytes) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn execute_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let opts = BenchOptions.default()
+    let out_path = Option.None<str>
+    let commit = "0000000000000000000000000000000000000000"
+    let timestamp = "1970-01-01T00:00:00Z"
+    let runner = RunnerInfo {
+        os: "unknown",
+        arch: "unknown",
+        cpu: "unknown",
+        cores: 1u64,
+        ci: false,
+    }
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--samples" && i + 1u64 < args.len() {
+            opts.samples = parse_u64_arg(args[i + 1u64], "--samples")?
+            i += 2u64
+        } else if a == "--warmup" && i + 1u64 < args.len() {
+            opts.warmup = parse_u64_arg(args[i + 1u64], "--warmup")?
+            i += 2u64
+        } else if a == "--max-events" && i + 1u64 < args.len() {
+            opts.sim_events = parse_u64_arg(args[i + 1u64], "--max-events")?.to_u32()
+            i += 2u64
+        } else if a == "--seeds" && i + 1u64 < args.len() {
+            opts.sim_seeds = parse_u64_arg(args[i + 1u64], "--seeds")?
+            i += 2u64
+        } else if a == "--no-shrink" {
+            opts.include_shrink = false
+            i += 1u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = Option.Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--commit" && i + 1u64 < args.len() {
+            commit = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--timestamp" && i + 1u64 < args.len() {
+            timestamp = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--os" && i + 1u64 < args.len() {
+            runner.os = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--arch" && i + 1u64 < args.len() {
+            runner.arch = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cpu" && i + 1u64 < args.len() {
+            runner.cpu = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--cores" && i + 1u64 < args.len() {
+            runner.cores = parse_u64_arg(args[i + 1u64], "--cores")?
+            i += 2u64
+        } else if a == "--ci" {
+            runner.ci = true
+            i += 1u64
+        } else {
+            fail BenchError { message: "unknown argument '${a}'" }
+        }
+    }
+
+    if opts.samples == 0u64 {
+        fail BenchError { message: "--samples must be >= 1" }
+    }
+
+    let entries = run_all_native(opts)?
+    let json = encode_bench_json(commit, timestamp, runner, entries)
+
+    match out_path {
+        .Some(p) => {
+            let bytes = std.bytes.of_str(json)
+            match try std.sys.Fs.write_atomic(p, bytes) {
+                .Ok(_) => {},
+                .Err(err) => fail BenchError {
+                    message: "failed to write '${p}': ${std.sys.IoKind.message(err.kind)}",
+                },
+            }
+        },
+        .None => {
+            let bytes = std.bytes.of_str(json)
+            match try std.sys.Stdio.write_out(bytes) {
+                .Ok(_) => {},
+                .Err(err) => fail BenchError {
+                    message: "failed to write stdout: ${std.sys.IoKind.message(err.kind)}",
+                },
+            }
+        },
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    match try execute_bench(args) {
+        .Ok(code) => code,
+        .Err(err) => {
+            write_err(err.message)
+            1u8
+        },
+    }
+}
