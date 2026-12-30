@@ -151,7 +151,8 @@ test('worker handler returns ok: false for config, memory, trap, and enforces ma
   assert.equal(posted.at(-1).msg.ok, false)
   assert.equal(posted.at(-1).msg.error, 'config')
   assert.equal(posted.at(-1).msg.needsConfirmation, true)
-  assert.ok(posted.at(-1).msg.cliCommand.includes('--max-events 250000'))
+  assert.ok(posted.at(-1).msg.cliCommand.startsWith('bloodline replay --chaos '))
+  assert.ok(posted.at(-1).msg.cliCommand.endsWith(' --seed 1'))
 
   // 3. max_events = 1,000,001 -> refused even with confirmed: true
   const overLink = encodeConfig({ ...makeProfile(PROTOCOL.ECHO, 'calm'), max_events: 1_000_001 })
@@ -159,7 +160,8 @@ test('worker handler returns ok: false for config, memory, trap, and enforces ma
   assert.equal(posted.at(-1).msg.ok, false)
   assert.equal(posted.at(-1).msg.error, 'config')
   assert.equal(posted.at(-1).msg.needsConfirmation, undefined)
-  assert.ok(posted.at(-1).msg.cliCommand.includes('--max-events 1000001'))
+  assert.ok(posted.at(-1).msg.cliCommand.startsWith('bloodline replay --chaos '))
+  assert.ok(posted.at(-1).msg.cliCommand.endsWith(' --seed 1'))
 
   // 4. Memory error -> error: "memory"
   injectMemoryError = true

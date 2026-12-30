@@ -1,16 +1,13 @@
 // RFC-0014 Web Worker entry point and testable message handler.
 // Zero external dependencies; runs in a browser Module Worker and in Node.js tests.
 
-import { BUG_NAME, PROTOCOL_NAME, decodeConfig } from './config.js'
+import { decodeConfig } from './config.js'
 import { LINK_MAX_EVENTS, SLIDER_MAX_EVENTS, WasmEngine } from './engine.js'
-import { formatSeed } from './url.js'
+import { encodeChaos, formatSeed } from './url.js'
 
 export function buildCliCommand(seed, cfg) {
-  const proto = PROTOCOL_NAME[cfg.protocol] ?? 'raft'
-  const bug = BUG_NAME[cfg.protocol]?.[cfg.bug] ?? 'none'
   const seedStr = typeof seed === 'bigint' ? formatSeed(seed) : String(seed)
-  const bugFlag = bug !== 'none' ? ` --bug ${bug}` : ''
-  return `bloodline replay --protocol ${proto} --nodes ${cfg.nodes} --seed ${seedStr} --max-events ${cfg.max_events}${bugFlag}`
+  return `bloodline replay --chaos ${encodeChaos(cfg)} --seed ${seedStr}`
 }
 
 export function createWorkerHandler({ getEngine, postMessage }) {
