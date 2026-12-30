@@ -10,6 +10,7 @@ dist/
 site-dist/
 site/emit/out/
 site/play/engine/
+site/node_modules/
 .blood/
 spec/.lake/
 .cache/
