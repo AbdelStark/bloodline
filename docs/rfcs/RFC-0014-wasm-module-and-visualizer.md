@@ -46,9 +46,11 @@ The result packs `status << 32 | length`:
 
 | Status | Meaning | Length |
 |---|---|---|
-| 0 | Log written | bytes written |
-| 1 | Invalid config | byte offset of the offending field |
+| 0 | Output written | bytes written |
+| 1 | Invalid input or config | byte offset of the offending field (or `0` for an unknown `profile`) |
 | 2 | Buffer too small; nothing usable written | bytes needed |
+
+For `bl_profile`, `protocol` uses the [RFC-0006](RFC-0006-event-log-and-config-codec.md#config-version-1-80-bytes) codes (`1` Raft, `2` Vein, `3` Echo) and `profile` uses `0` for `calm`, `1` for `default`, and `2` for `storm`. It writes the 80-byte encoding of that [named profile](RFC-0006-event-log-and-config-codec.md#named-profiles) with `bug = 0` and the protocol's default node count (`3` for Raft and Echo, `1` for Vein). An unknown `protocol` returns status `1` with length `1`; an unknown `profile` returns status `1` with length `0`; a buffer shorter than 80 bytes returns status `2` with length `80`.
 
 `[u8]` and `mut [u8]` cross the boundary as pointer and length. The host allocates with the module's `blood_alloc` and `blood_free`. A prototype on the pinned toolchain confirmed this shape: the module has no imports, exports memory, and produces the same results as the native build on a crash-injecting run. Its size was 32,787 bytes gzipped, without the Raft example.
 

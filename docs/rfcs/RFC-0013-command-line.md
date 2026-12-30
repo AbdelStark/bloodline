@@ -27,7 +27,7 @@ PRD section 4 names the three commands. The scope section assigns parallel seed 
 
 ```
 bloodline run    [CONFIG] [--seeds START:COUNT] [--workers N] [--keep-going] [--json]
-bloodline replay [CONFIG] --seed U64 [--plan FILE] [--log FILE] [--print [FROM:COUNT]] [--json]
+bloodline replay ([CONFIG] --seed U64 | --plan FILE) [--log FILE] [--print [FROM:COUNT]] [--json]
 bloodline shrink [CONFIG] --seed U64 [--max-runs N] [--out FILE] [--json]
 bloodline --version
 
@@ -75,6 +75,8 @@ Progress goes to standard error, only when it is a terminal.
   "elapsed_ms": 1840
 }
 ```
+
+`run --json` and `replay --json` both emit `bloodline.run/1` (for `replay`, `seeds` is `{ "start": "<seed>", "count": "1", "completed": "1" }`). `shrink --json` emits the `bloodline.plan/1` object of [RFC-0008](RFC-0008-trace-shrinker.md#plan-file) to standard output (and also writes it to `--out` if given).
 
 ### Exit codes
 
