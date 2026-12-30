@@ -10,6 +10,7 @@
    - `node conformance/gates.mjs`
    - `node conformance/compile_fail.mjs`
    - `node conformance/compare.mjs --engines lean,native --set shared --protocol echo` for engine changes (`--update` regenerates `conformance/golden.tsv` from Lean in `spec-change` PRs)
+   - `node conformance/wasm_smoke.mjs` for WebAssembly module changes
 4. A change in an accepted decision requires editing its RFC in a `spec-change` pull request. Replacing a decision requires a new RFC, with the old RFC marked `Superseded by RFC-NNNN`.
 5. All required checks must pass before merge.
 
@@ -62,6 +63,24 @@ Every compiler refusal that `bloodline` relies on (FR2 capability purity, FR4 li
    ```
 2. Create the corrected passing twin `conformance/compile_fail/<name>.ok.blood` so the case cannot pass due to an unrelated syntax or type error.
 3. Run `node conformance/compile_fail.mjs` and confirm both the refusal and its passing twin succeed.
+
+### Building the WebAssembly module
+
+`blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib` requires a Clang with the `wasm32` backend and `wasm-ld` on `PATH`:
+
+- **macOS**: Apple Clang lacks the `wasm32` backend. Install LLVM and LLD via Homebrew (`brew install llvm lld`) and prepend them to `PATH`:
+  ```sh
+  PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH" \
+    blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/bloodline.wasm
+  node conformance/wasm_smoke.mjs /tmp/bloodline.wasm
+  ```
+- **Ubuntu / Debian**: install `clang-18` and `lld-18` and prepend `/usr/lib/llvm-18/bin` to `PATH`:
+  ```sh
+  sudo apt-get install -y clang-18 lld-18
+  PATH="/usr/lib/llvm-18/bin:$PATH" \
+    blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/bloodline.wasm
+  node conformance/wasm_smoke.mjs /tmp/bloodline.wasm
+  ```
 
 ## Licence
 
