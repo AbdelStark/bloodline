@@ -134,6 +134,40 @@ def hex64 (v : UInt64) : String :=
   let shifts : List UInt64 := [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0]
   String.ofList (shifts.map (fun s => hexDigit (v >>> s)))
 
+/-- Format a list of bytes as lowercase hexadecimal digits. -/
+def bytesToHex (bs : List UInt8) : String :=
+  let nibble (n : UInt8) : Char :=
+    let d := (n &&& 0xF).toNat
+    if d < 10 then Char.ofNat ('0'.toNat + d) else Char.ofNat ('a'.toNat + (d - 10))
+  String.ofList (bs.flatMap (fun (b : UInt8) => [nibble (b >>> 4), nibble b]))
+
+/-- Round-trip theorem for little-endian `UInt32` encoding. -/
+theorem decodeU32LE_encodeU32LE (v : UInt32) : decodeU32LE (encodeU32LE v) = some v := by
+  simp only [decodeU32LE, encodeU32LE]
+  congr 1
+  apply UInt32.eq_of_toBitVec_eq
+  ext i hi
+  simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
+    UInt32.toBitVec_toUInt8, UInt32.toBitVec_and, UInt32.toBitVec_shiftRight,
+    BitVec.getElem_or, BitVec.getElem_setWidth]
+  have h255_8 : ∀ k (hk : k < 8), (BitVec.ofNat 8 255)[k]'(by omega) = true := by
+    intro k hk; match k with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => decide +revert
+  have h255_32 : ∀ k (hk : k < 8), (BitVec.ofNat 32 255)[k]'(by omega) = true := by
+    intro k hk; match k with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => decide +revert
+  have h8 : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) := by omega
+  rcases h8 with h | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩
+  · have hlt : i < 16 ∧ i < 24 := by omega
+    simp [h, hlt, h255_8, BitVec.getLsbD_eq_getElem hi]
+  · have hlt : ¬(i < 8) ∧ i < 16 ∧ i < 24 ∧ i - 8 < 8 := by omega
+    have heq : 8 + (i - 8) = i := by omega
+    simp [h1, hlt, h255_32, heq, BitVec.getLsbD_eq_getElem hi]
+  · have hlt : ¬(i < 8) ∧ ¬(i < 16) ∧ ¬(i - 8 < 8) ∧ i < 24 ∧ i - 16 < 8 := by omega
+    have heq : 16 + (i - 16) = i := by omega
+    simp [hlt, h255_32, heq, BitVec.getLsbD_eq_getElem hi]
+  · have hlt : ¬(i < 8) ∧ ¬(i < 16) ∧ ¬(i < 24) ∧ ¬(i - 8 < 8) ∧ ¬(i - 16 < 8) ∧ i - 24 < 8 := by omega
+    have heq : 24 + (i - 24) = i := by omega
+    simp [hlt, h255_32, heq, BitVec.getLsbD_eq_getElem hi]
+
 #guard decodeU16LE (encodeU16LE 0x1234) == some 0x1234
 #guard decodeU32LE (encodeU32LE 0x12345678) == some 0x12345678
 #guard decodeU64LE (encodeU64LE 0x0123456789ABCDEF) == some 0x0123456789ABCDEF
