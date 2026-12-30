@@ -1,0 +1,91 @@
+namespace bloodline
+
+/// Zero-based identifier of a cluster node (`0..7`).
+pub type NodeId = u8 where self < 8
+
+/// Zero-based identifier of a node's persistent file (`0..3`).
+pub type FileId = u8 where self < 4
+
+/// Zero-based identifier of a node-local timer (`0..7`).
+pub type TimerId = u8 where self < 8
+
+/// The running incarnation of this node has lost power. Never raised by live layers.
+@derive(Copy, Eq, Show)
+pub struct Crash {
+    node: u8,
+    incarnation: u32,
+}
+
+/// Protocol-level facts emitted via `Probe.emit` for online safety monitors and the event log (RFC-0007).
+@derive(Copy, Eq, Show)
+pub enum Observation {
+    LeaderElected { term: u32 },
+    SteppedDown { term: u32 },
+    EntryAppended { term: u32, index: u64, digest: u64 },
+    LogTruncated { from: u64 },
+    EntryCommitted { term: u32, index: u64, digest: u64 },
+    RequestAcked { id: u32, index: u64 },
+    ReadServed { id: u32, applied: u64 },
+    IndexIssued { id: u32, index: u64 },
+    StatelessSigned { id: u32 },
+}
+
+/// Unreliable datagram network boundary for protocol code (RFC-0001).
+pub service Net {
+    /// Queues one datagram. Success does not imply delivery.
+    /// Requires `to` to be a different node and `payload.len() <= 65_535`.
+    fn send(to: NodeId, payload: [u8]) fails { Crash }
+}
+
+/// Crash-consistent file storage boundary for protocol code (RFC-0001).
+pub service Disk {
+    /// Buffered write. Extends the file with zeros if `offset` is past its end.
+    fn write(file: FileId, offset: u64, bytes: [u8]) fails { Crash }
+    /// Makes every earlier write to `file` durable before returning.
+    fn fsync(file: FileId) fails { Crash }
+    /// Reads the volatile image; short at end of file.
+    fn read(file: FileId, offset: u64, len: u64) -> Vec<u8>
+    /// Returns the current volatile file size in bytes.
+    fn size(file: FileId) -> u64
+}
+
+/// Node-local clock and single-shot timer boundary (RFC-0001).
+pub service Clock {
+    /// Node-local time since this incarnation booted, in microseconds. Subject to drift, never to jumps.
+    fn mono_us() -> u64
+    /// Node-local wall time in Unix microseconds. Subject to drift and jumps.
+    fn wall_us() -> u64
+    /// Arms `timer` to fire once after `delay_us` of node-local time, replacing any earlier arming.
+    fn set_timer(timer: TimerId, delay_us: u64)
+    /// Cancels any pending arming of `timer`.
+    fn cancel_timer(timer: TimerId)
+}
+
+/// Predictable simulation PRNG — MUST NOT be used for cryptographic keys, nonces, or tokens.
+/// All draws are derived deterministically from the run seed for replayability (RFC-0002).
+pub service Rng {
+    /// Returns the next deterministic 64-bit value from this node's stream.
+    fn next_u64() -> u64
+    /// Uniform in `0..n`. Requires `1 <= n < 2^32`.
+    fn below(n: u64) -> u64
+}
+
+/// Observation channel for online monitors and the event log. Has no effect on protocol behaviour.
+pub service Probe {
+    /// Records one protocol observation.
+    fn emit(o: Observation)
+}
+
+/// Event-driven protocol interface driven by the simulation or live engine (RFC-0001).
+pub service Protocol {
+    /// Called when `node` boots a fresh incarnation from its durable disk state.
+    fn boot(node: NodeId) fails { Crash }
+    /// Called when a datagram from `from` is delivered to `node`.
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash }
+    /// Called when `timer` fires on `node`.
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash }
+    /// Called when a client request `(id, arg)` arrives at `node`.
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash }
+    /// Consumes all in-memory state of `node`, including linear tokens. Cannot fail.
+    fn on_crash(node: NodeId)
+}
