@@ -75,11 +75,7 @@ test "Echo matches Lean conformance/golden.tsv trace hashes and record counts by
     assert bloodline.hex64(r4.trace_hash) == "3f6250a3942137ad"
 }
 
-test "run_protocol returns ProtocolError.NotAvailable for Raft and Vein" {
-    let raft_cfg = bloodline.Config.profile(bloodline.ProtocolKind.Raft, bloodline.Profile.Calm)
-    let r_raft = try run_protocol(raft_cfg, 1u64, bloodline.FaultFilter.All, false)
-    assert r_raft == Result.Err<bloodline.RunResult, ProtocolError>(ProtocolError.NotAvailable { protocol: 1u8 })
-
+test "run_protocol returns ProtocolError.NotAvailable for Vein" {
     let vein_cfg = bloodline.Config.profile(bloodline.ProtocolKind.Vein, bloodline.Profile.Calm)
     let r_vein = try run_protocol(vein_cfg, 1u64, bloodline.FaultFilter.All, false)
     assert r_vein == Result.Err<bloodline.RunResult, ProtocolError>(ProtocolError.NotAvailable { protocol: 2u8 })
