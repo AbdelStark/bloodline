@@ -12,6 +12,7 @@ pub struct PrintRange {
 pub struct ReplayOptions {
     cfg: bloodline.Config,
     seed: u64,
+    plan_path: Option<str>,
     log_path: Option<str>,
     print_range: Option<PrintRange>,
     json: bool,
@@ -115,6 +116,7 @@ pub fn parse_print_range(raw: str) -> PrintRange fails { CliError } {
 pub fn parse_replay_args(args: [str]) -> ReplayOptions fails { CliError } {
     let cb = ConfigBuilder.new()
     let seed = Option.None<u64>
+    let plan_path = Option.None<str>
     let log_path = Option.None<str>
     let print_range = Option.None<PrintRange>
     let json = false
@@ -138,6 +140,17 @@ pub fn parse_replay_args(args: [str]) -> ReplayOptions fails { CliError } {
                 }
             }
             seed = Option.Some(s)
+            i = next
+            continue
+        }
+        if flag == "--plan" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            if val.len() == 0u64 {
+                fail CliError.InvalidArgs {
+                    message: "option '--plan' requires a non-empty file path",
+                }
+            }
+            plan_path = Option.Some(move val)
             i = next
             continue
         }
@@ -186,11 +199,6 @@ pub fn parse_replay_args(args: [str]) -> ReplayOptions fails { CliError } {
             i += 1u64
             continue
         }
-        if flag == "--plan" {
-            fail CliError.InvalidArgs {
-                message: "option '--plan' is not implemented yet",
-            }
-        }
         fail CliError.InvalidArgs {
             message: "unknown option '${flag}' for replay",
         }
@@ -201,15 +209,43 @@ pub fn parse_replay_args(args: [str]) -> ReplayOptions fails { CliError } {
             message: "--print cannot be combined with --json",
         }
     }
+
+    let has_any_cfg = cb.has_protocol
+        || cb.has_nodes
+        || cb.has_bug
+        || cb.has_profile
+        || cb.set_fields.len() > 0u64
+        || cb.has_chaos
+
+    match plan_path {
+        .Some(pp) => {
+            if seed.is_some() || has_any_cfg {
+                fail CliError.InvalidArgs {
+                    message: "--plan cannot be combined with --seed or config options",
+                }
+            }
+            return ReplayOptions {
+                cfg: bloodline.Config.profile(bloodline.ProtocolKind.Raft, bloodline.Profile.Default),
+                seed: 0u64,
+                plan_path: Option.Some(pp),
+                log_path,
+                print_range,
+                json,
+            }
+        },
+        .None => {},
+    }
+
     let .Some(s) = seed else {
         fail CliError.InvalidArgs {
-            message: "replay requires --seed U64",
+            message: "replay requires --seed U64 or --plan FILE",
         }
     }
     let cfg = ConfigBuilder.build(cb)?
     ReplayOptions {
         cfg,
         seed: s,
+        plan_path: Option.None<str>,
         log_path,
         print_range,
         json,
@@ -373,24 +409,125 @@ priv fn finalize_replay(
     (stdout_text, exit_code)
 }
 
-priv fn run_once(cfg: bloodline.Config, seed: u64, keep_log: bool) -> bloodline.RunResult fails { CliError } {
-    let filter = bloodline.FaultFilter.All
+priv fn run_once(
+    cfg: bloodline.Config,
+    seed: u64,
+    filter: bloodline.FaultFilter,
+    keep_log: bool,
+) -> bloodline.RunResult fails { CliError } {
     match try bloodline_examples.run_protocol(cfg, seed, filter, keep_log) {
         .Ok(res) => res,
         .Err(err) => match err {
             .NotAvailable { protocol } => fail CliError.InvalidConfig {
-                message: "protocol code ${protocol} is not available yet (supported: echo)",
+                message: "protocol code ${protocol} is not available yet (supported: echo, raft)",
             },
         },
     }
 }
 
+/// Return plan fault identifiers that never fired during `fired` (RFC-0008#failure-modes).
+pub fn find_unused_plan_faults(plan_faults: [u64], fired: [bloodline.FiredFault]) -> Vec<u64> {
+    let unused = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < plan_faults.len() {
+        let pid = plan_faults[i]
+        let seen = false
+        let j: u64 = 0u64
+        while j < fired.len() {
+            if fired[j].id == pid {
+                seen = true
+                break
+            }
+            j += 1u64
+        }
+        if !seen {
+            unused.push(pid)
+        }
+        i += 1u64
+    }
+    unused
+}
+
+/// Verify a plan replay's trace hash against `plan.trace_hash`, compute unused plan faults,
+/// and finalize replay output (shared by production and tests).
+priv fn finalize_plan_replay(
+    opts: ReplayOptions,
+    plan: Plan,
+    res1: bloodline.RunResult,
+    res2: bloodline.RunResult,
+    elapsed_ms: u64,
+) -> (str, Vec<u64>, u8) needs { std.sys.Fs } fails { CliError } {
+    if res1.trace_hash != res2.trace_hash {
+        let h1 = bloodline.hex64(res1.trace_hash)
+        let h2 = bloodline.hex64(res2.trace_hash)
+        fail CliError.Nondeterminism {
+            message: "nondeterminism detected for seed ${plan.seed}: run 1 hash ${h1} != run 2 hash ${h2}",
+        }
+    }
+    if res1.trace_hash != plan.trace_hash {
+        let got = bloodline.hex64(res1.trace_hash)
+        let exp = bloodline.hex64(plan.trace_hash)
+        fail CliError.Nondeterminism {
+            message: "plan trace_hash mismatch for seed ${plan.seed}: got ${got}, expected ${exp}",
+        }
+    }
+    let unused = find_unused_plan_faults(plan.faults, res1.faults)
+    let resolved_opts = ReplayOptions {
+        cfg: plan.cfg.clone(),
+        seed: plan.seed,
+        plan_path: opts.plan_path.clone(),
+        log_path: opts.log_path.clone(),
+        print_range: opts.print_range,
+        json: opts.json,
+    }
+    let (out, code) = finalize_replay(resolved_opts, res1, res2, elapsed_ms)?
+    (out, unused, code)
+}
+
 /// Execute `bloodline replay` (runs seed twice to check determinism, exports `--log`, prints stdout).
 pub fn execute_replay(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let opts = parse_replay_args(args)?
+    match opts.plan_path {
+        .Some(path) => {
+            let raw_bytes = match try std.sys.Fs.read(path) {
+                .Ok(b) => b,
+                .Err(err) => fail CliError.Io {
+                    path: path.clone(),
+                    cause: std.sys.IoKind.message(err.kind),
+                },
+            }
+            let raw = match try std.text.from_utf8(raw_bytes) {
+                .Ok(text) => text,
+                .Err(_) => fail CliError.InvalidConfig {
+                    message: "invalid plan file '${path}': not valid UTF-8",
+                },
+            }
+            let plan = decode_plan(raw)?
+            let start_ns = std.perf.now_ns()
+            let res1 = run_once(plan.cfg, plan.seed, bloodline.FaultFilter.Only { ids: plan.faults.clone() }, true)?
+            let res2 = run_once(plan.cfg, plan.seed, bloodline.FaultFilter.Only { ids: plan.faults.clone() }, false)?
+            let end_ns = std.perf.now_ns()
+            let elapsed_ms = if end_ns >= start_ns {
+                (end_ns - start_ns) / 1_000_000u64
+            } else {
+                0u64
+            }
+            let (out, unused, code) = finalize_plan_replay(opts, plan, res1, res2, elapsed_ms)?
+            let ui: u64 = 0u64
+            while ui < unused.len() {
+                let fid = unused[ui]
+                write_stderr("unused plan fault: ${fid}\n")
+                ui += 1u64
+            }
+            write_stdout(out)?
+            return code
+        },
+        .None => {},
+    }
+
     let start_ns = std.perf.now_ns()
-    let res1 = run_once(opts.cfg, opts.seed, true)?
-    let res2 = run_once(opts.cfg, opts.seed, false)?
+    let res1 = run_once(opts.cfg, opts.seed, bloodline.FaultFilter.All, true)?
+    let res2 = run_once(opts.cfg, opts.seed, bloodline.FaultFilter.All, false)?
     let end_ns = std.perf.now_ns()
     let elapsed_ms = if end_ns >= start_ns {
         (end_ns - start_ns) / 1_000_000u64

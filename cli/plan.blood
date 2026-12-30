@@ -1,0 +1,633 @@
+namespace bloodline_cli
+
+/// Violation summary stored inside a `bloodline.plan/1` file (RFC-0008#plan-file).
+@derive(Eq, Show)
+pub struct PlanViolation {
+    kind: u8,
+    name: str,
+    event_index: u64,
+}
+
+/// Decoded `bloodline.plan/1` file (RFC-0008#plan-file).
+@derive(Eq, Show)
+pub struct Plan {
+    seed: u64,
+    cfg: bloodline.Config,
+    faults: Vec<u64>,
+    violation: PlanViolation,
+    minimal: bool,
+    runs: u32,
+    trace_hash: u64,
+}
+
+priv fn plan_sort_dedup_u64(raw: [u64]) -> Vec<u64> {
+    let n = raw.len()
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+    let a = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        a.push(raw[i])
+        i += 1u64
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let b = Vec.new<u64>()
+        let left: u64 = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let p = left
+            let q = mid
+            while p < mid && q < right {
+                if a[p] <= a[q] {
+                    b.push(a[p])
+                    p += 1u64
+                } else {
+                    b.push(a[q])
+                    q += 1u64
+                }
+            }
+            while p < mid {
+                b.push(a[p])
+                p += 1u64
+            }
+            while q < right {
+                b.push(a[q])
+                q += 1u64
+            }
+            left += width * 2u64
+        }
+        a = b
+        width = width * 2u64
+    }
+    let out = Vec.new<u64>()
+    let j: u64 = 0u64
+    while j < a.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64] != a[j] {
+            out.push(a[j])
+        }
+        j += 1u64
+    }
+    out
+}
+
+priv fn violation_kind_from_code(code: u8) -> Option<bloodline.ViolationKind> {
+    if code == 1u8 { return Option.Some(bloodline.ViolationKind.TwoLeaders) }
+    if code == 2u8 { return Option.Some(bloodline.ViolationKind.LogMismatch) }
+    if code == 3u8 { return Option.Some(bloodline.ViolationKind.CommitDivergence) }
+    if code == 4u8 { return Option.Some(bloodline.ViolationKind.CommittedEntryLost) }
+    if code == 5u8 { return Option.Some(bloodline.ViolationKind.StaleRead) }
+    if code == 6u8 { return Option.Some(bloodline.ViolationKind.OrderViolation) }
+    if code == 7u8 { return Option.Some(bloodline.ViolationKind.IndexReused) }
+    if code == 15u8 { return Option.Some(bloodline.ViolationKind.MalformedObservation) }
+    Option.None<bloodline.ViolationKind>
+}
+
+/// Parse a strict 16-character lowercase hexadecimal `u64` digest.
+pub fn parse_hex64_strict(s: str) -> Option<u64> {
+    if s.len() != 16u64 {
+        return Option.None<u64>
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b = s.byte(i)
+        let nib = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else {
+            return Option.None<u64>
+        }
+        acc = (acc << 4u64) | nib
+        i += 1u64
+    }
+    Option.Some(acc)
+}
+
+/// Deterministically encode a `Plan` as canonical `bloodline.plan/1` JSON (RFC-0008#plan-file).
+/// 64-bit integers (`seed` and `faults`) are encoded as decimal strings.
+pub fn encode_plan(p: Plan) -> str {
+    let cfg_b64 = bloodline.Config.encode_base64url(p.cfg)
+    let sorted = plan_sort_dedup_u64(p.faults)
+    let faults_json = "["
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let fid = sorted[i]
+        if i == 0u64 {
+            faults_json = "${faults_json}\"${fid}\""
+        } else {
+            faults_json = "${faults_json},\"${fid}\""
+        }
+        i += 1u64
+    }
+    faults_json = "${faults_json}]"
+    let min_str = if p.minimal { "true" } else { "false" }
+    let hash_hex = bloodline.hex64(p.trace_hash)
+    "{\"schema\":\"bloodline.plan/1\",\"seed\":\"${p.seed}\",\"config\":\"${cfg_b64}\",\"faults\":${faults_json},\"violation\":{\"kind\":${p.violation.kind},\"name\":\"${p.violation.name}\",\"event_index\":${p.violation.event_index}},\"minimal\":${min_str},\"runs\":${p.runs},\"trace_hash\":\"${hash_hex}\"}\n"
+}
+
+// --- Strict recursive-descent JSON reader for bloodline.plan/1 ---
+
+priv struct JsonCursor {
+    raw: str,
+    pos: u64,
+}
+
+priv fn jc_skip_ws(mut c: JsonCursor) {
+    while c.pos < c.raw.len() {
+        let b = c.raw.byte(c.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jc_peek(c: JsonCursor) -> Option<u8> {
+    if c.pos < c.raw.len() {
+        Option.Some(c.raw.byte(c.pos))
+    } else {
+        Option.None<u8>
+    }
+}
+
+priv fn jc_expect_byte(mut c: JsonCursor, expected: u8, ctx: str) fails { CliError } {
+    jc_skip_ws(mut c)
+    match jc_peek(c) {
+        .Some(b) => {
+            if b != expected {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: ${ctx} at byte ${c.pos}",
+                }
+            }
+            c.pos += 1u64
+        },
+        .None => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unexpected end of input (${ctx})",
+        },
+    }
+}
+
+priv fn jc_parse_string(mut c: JsonCursor, field: str) -> str fails { CliError } {
+    jc_skip_ws(mut c)
+    match jc_peek(c) {
+        .Some(b) => {
+            if b != 34u8 { // '"'
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: field '${field}' must be a JSON string",
+                }
+            }
+        },
+        .None => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unexpected end of input while reading string for '${field}'",
+        },
+    }
+    c.pos += 1u64
+    let out = Vec.new<u8>()
+    while c.pos < c.raw.len() {
+        let b = c.raw.byte(c.pos)
+        c.pos += 1u64
+        if b == 34u8 {
+            match try std.text.from_utf8(out) {
+                .Ok(s) => return s,
+                .Err(_) => fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: non-UTF-8 string in '${field}'",
+                },
+            }
+        }
+        if b < 32u8 {
+            fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unescaped control character in '${field}'",
+            }
+        }
+        if b == 92u8 { // '\\'
+            if c.pos >= c.raw.len() {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: truncated escape sequence in '${field}'",
+                }
+            }
+            let esc = c.raw.byte(c.pos)
+            c.pos += 1u64
+            if esc == 34u8 {
+                out.push(34u8)
+            } else if esc == 92u8 {
+                out.push(92u8)
+            } else if esc == 47u8 {
+                out.push(47u8)
+            } else if esc == 98u8 {
+                out.push(8u8)
+            } else if esc == 102u8 {
+                out.push(12u8)
+            } else if esc == 110u8 {
+                out.push(10u8)
+            } else if esc == 114u8 {
+                out.push(13u8)
+            } else if esc == 116u8 {
+                out.push(9u8)
+            } else {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: unsupported escape in '${field}'",
+                }
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    fail CliError.InvalidConfig {
+        message: "invalid plan JSON: unterminated string in '${field}'",
+    }
+}
+
+priv fn jc_parse_u64_num(mut c: JsonCursor, field: str) -> u64 fails { CliError } {
+    jc_skip_ws(mut c)
+    let start = c.pos
+    while c.pos < c.raw.len() {
+        let b = c.raw.byte(c.pos)
+        if b >= 48u8 && b <= 57u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: field '${field}' must be an unsigned integer",
+        }
+    }
+    // Reject leading zeros on multi-digit JSON numbers (RFC 8259).
+    if c.pos - start > 1u64 && c.raw.byte(start) == 48u8 {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: field '${field}' has invalid leading zero",
+        }
+    }
+    // Reject fractional or exponent suffixes on integer fields.
+    match jc_peek(c) {
+        .Some(b) => {
+            if b == 46u8 || b == 101u8 || b == 69u8 {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: field '${field}' must be an integer",
+                }
+            }
+        },
+        .None => {},
+    }
+    let out = Vec.new<u8>()
+    let i = start
+    while i < c.pos {
+        out.push(c.raw.byte(i))
+        i += 1u64
+    }
+    let s = match try std.text.from_utf8(out) {
+        .Ok(v) => v,
+        .Err(_) => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: invalid integer in '${field}'",
+        },
+    }
+    let .Some(val) = parse_u64_strict(s) else {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: field '${field}' overflows u64",
+        }
+    }
+    val
+}
+
+priv fn jc_parse_bool(mut c: JsonCursor, field: str) -> bool fails { CliError } {
+    jc_skip_ws(mut c)
+    if c.pos + 4u64 <= c.raw.len()
+        && c.raw.byte(c.pos) == 116u8
+        && c.raw.byte(c.pos + 1u64) == 114u8
+        && c.raw.byte(c.pos + 2u64) == 117u8
+        && c.raw.byte(c.pos + 3u64) == 101u8
+    {
+        c.pos += 4u64
+        return true
+    }
+    if c.pos + 5u64 <= c.raw.len()
+        && c.raw.byte(c.pos) == 102u8
+        && c.raw.byte(c.pos + 1u64) == 97u8
+        && c.raw.byte(c.pos + 2u64) == 108u8
+        && c.raw.byte(c.pos + 3u64) == 115u8
+        && c.raw.byte(c.pos + 4u64) == 101u8
+    {
+        c.pos += 5u64
+        return false
+    }
+    fail CliError.InvalidConfig {
+        message: "invalid plan JSON: field '${field}' must be a JSON boolean",
+    }
+}
+
+priv fn jc_parse_faults_array(mut c: JsonCursor) -> Vec<u64> fails { CliError } {
+    jc_expect_byte(mut c, 91u8, "expected '[' for 'faults'")?
+    let out = Vec.new<u64>()
+    jc_skip_ws(mut c)
+    match jc_peek(c) {
+        .Some(b) => {
+            if b == 93u8 {
+                c.pos += 1u64
+                return out
+            }
+        },
+        .None => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unterminated 'faults' array",
+        },
+    }
+    while true {
+        let s = jc_parse_string(mut c, "faults[]")?
+        let .Some(fid) = parse_u64_strict(s) else {
+            fail CliError.InvalidConfig {
+                message: "invalid plan JSON: fault id '${s}' is not a valid u64 decimal string",
+            }
+        }
+        out.push(fid)
+        jc_skip_ws(mut c)
+        match jc_peek(c) {
+            .Some(b) => {
+                if b == 44u8 { // ','
+                    c.pos += 1u64
+                    continue
+                }
+                if b == 93u8 { // ']'
+                    c.pos += 1u64
+                    return plan_sort_dedup_u64(out)
+                }
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: expected ',' or ']' in 'faults' at byte ${c.pos}",
+                }
+            },
+            .None => fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unterminated 'faults' array",
+            },
+        }
+    }
+    out
+}
+
+priv fn jc_parse_violation_obj(mut c: JsonCursor) -> PlanViolation fails { CliError } {
+    jc_expect_byte(mut c, 123u8, "expected '{' for 'violation'")?
+    let has_kind = false
+    let kind_val: u8 = 0u8
+    let has_name = false
+    let name_val = ""
+    let has_event_index = false
+    let event_index_val: u64 = 0u64
+
+    jc_skip_ws(mut c)
+    match jc_peek(c) {
+        .Some(b) => {
+            if b == 125u8 {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: empty 'violation' object",
+                }
+            }
+        },
+        .None => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unterminated 'violation' object",
+        },
+    }
+
+    while true {
+        let key = jc_parse_string(mut c, "violation.<key>")?
+        jc_expect_byte(mut c, 58u8, "expected ':' after violation key '${key}'")?
+        if key == "kind" {
+            if has_kind {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'violation.kind'" }
+            }
+            let k64 = jc_parse_u64_num(mut c, "violation.kind")?
+            if k64 > 255u64 {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: 'violation.kind' out of u8 range" }
+            }
+            kind_val = k64.to_u8()
+            has_kind = true
+        } else if key == "name" {
+            if has_name {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'violation.name'" }
+            }
+            name_val = jc_parse_string(mut c, "violation.name")?
+            has_name = true
+        } else if key == "event_index" {
+            if has_event_index {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'violation.event_index'" }
+            }
+            event_index_val = jc_parse_u64_num(mut c, "violation.event_index")?
+            has_event_index = true
+        } else {
+            fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unknown field 'violation.${key}'",
+            }
+        }
+        jc_skip_ws(mut c)
+        match jc_peek(c) {
+            .Some(b) => {
+                if b == 44u8 {
+                    c.pos += 1u64
+                    continue
+                }
+                if b == 125u8 {
+                    c.pos += 1u64
+                    break
+                }
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: expected ',' or '}' in 'violation' at byte ${c.pos}",
+                }
+            },
+            .None => fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unterminated 'violation' object",
+            },
+        }
+    }
+
+    if !has_kind || !has_name || !has_event_index {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: 'violation' requires kind, name, and event_index",
+        }
+    }
+    let .Some(vk) = violation_kind_from_code(kind_val) else {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unknown violation.kind ${kind_val}",
+        }
+    }
+    let expected_name = violation_kind_name(vk)
+    if name_val != expected_name {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: violation.name '${name_val}' does not match kind ${kind_val} ('${expected_name}')",
+        }
+    }
+    PlanViolation {
+        kind: kind_val,
+        name: name_val,
+        event_index: event_index_val,
+    }
+}
+
+/// Strictly decode a `bloodline.plan/1` JSON document (RFC-0008#plan-file).
+/// Refuses JSON numbers where decimal strings are required (`seed` and `faults[]`),
+/// rejects unknown or missing fields, and validates the embedded base64url config.
+pub fn decode_plan(raw: str) -> Plan fails { CliError } {
+    let c = JsonCursor { raw: raw.clone(), pos: 0u64 }
+    jc_expect_byte(mut c, 123u8, "expected '{' at start of plan")?
+
+    let has_schema = false
+    let has_seed = false
+    let seed_val: u64 = 0u64
+    let has_config = false
+    let cfg_val = bloodline.Config.profile(bloodline.ProtocolKind.Raft, bloodline.Profile.Default)
+    let has_faults = false
+    let faults_val = Vec.new<u64>()
+    let has_violation = false
+    let viol_val = PlanViolation { kind: 0u8, name: "", event_index: 0u64 }
+    let has_minimal = false
+    let minimal_val = false
+    let has_runs = false
+    let runs_val: u32 = 0u32
+    let has_trace_hash = false
+    let trace_hash_val: u64 = 0u64
+
+    jc_skip_ws(mut c)
+    match jc_peek(c) {
+        .Some(b) => {
+            if b == 125u8 {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: empty plan object",
+                }
+            }
+        },
+        .None => fail CliError.InvalidConfig {
+            message: "invalid plan JSON: unexpected end of input",
+        },
+    }
+
+    while true {
+        let key = jc_parse_string(mut c, "<plan key>")?
+        jc_expect_byte(mut c, 58u8, "expected ':' after key '${key}'")?
+        if key == "schema" {
+            if has_schema {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'schema'" }
+            }
+            let s = jc_parse_string(mut c, "schema")?
+            if s != "bloodline.plan/1" {
+                fail CliError.InvalidConfig {
+                    message: "unsupported plan schema '${s}' (expected 'bloodline.plan/1')",
+                }
+            }
+            has_schema = true
+        } else if key == "seed" {
+            if has_seed {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'seed'" }
+            }
+            let s = jc_parse_string(mut c, "seed")?
+            let .Some(sv) = parse_u64_strict(s) else {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: seed '${s}' is not a valid u64 decimal string",
+                }
+            }
+            seed_val = sv
+            has_seed = true
+        } else if key == "config" {
+            if has_config {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'config'" }
+            }
+            let b64 = jc_parse_string(mut c, "config")?
+            match try bloodline.Config.decode_base64url(b64) {
+                .Ok(decoded) => {
+                    cfg_val = decoded
+                    has_config = true
+                },
+                .Err(err) => fail CliError.InvalidConfig {
+                    message: "invalid plan config: ${format_config_error(err, 0u8)}",
+                },
+            }
+        } else if key == "faults" {
+            if has_faults {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'faults'" }
+            }
+            faults_val = jc_parse_faults_array(mut c)?
+            has_faults = true
+        } else if key == "violation" {
+            if has_violation {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'violation'" }
+            }
+            viol_val = jc_parse_violation_obj(mut c)?
+            has_violation = true
+        } else if key == "minimal" {
+            if has_minimal {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'minimal'" }
+            }
+            minimal_val = jc_parse_bool(mut c, "minimal")?
+            has_minimal = true
+        } else if key == "runs" {
+            if has_runs {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'runs'" }
+            }
+            let r64 = jc_parse_u64_num(mut c, "runs")?
+            if r64 > 4_294_967_295u64 {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: 'runs' exceeds u32 range" }
+            }
+            runs_val = r64.to_u32()
+            has_runs = true
+        } else if key == "trace_hash" {
+            if has_trace_hash {
+                fail CliError.InvalidConfig { message: "invalid plan JSON: duplicate 'trace_hash'" }
+            }
+            let h = jc_parse_string(mut c, "trace_hash")?
+            let .Some(hv) = parse_hex64_strict(h) else {
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: trace_hash '${h}' must be 16 lowercase hex chars",
+                }
+            }
+            trace_hash_val = hv
+            has_trace_hash = true
+        } else {
+            fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unknown field '${key}'",
+            }
+        }
+
+        jc_skip_ws(mut c)
+        match jc_peek(c) {
+            .Some(b) => {
+                if b == 44u8 {
+                    c.pos += 1u64
+                    continue
+                }
+                if b == 125u8 {
+                    c.pos += 1u64
+                    break
+                }
+                fail CliError.InvalidConfig {
+                    message: "invalid plan JSON: expected ',' or '}' at byte ${c.pos}",
+                }
+            },
+            .None => fail CliError.InvalidConfig {
+                message: "invalid plan JSON: unterminated plan object",
+            },
+        }
+    }
+
+    jc_skip_ws(mut c)
+    if c.pos != c.raw.len() {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: trailing characters at byte ${c.pos}",
+        }
+    }
+
+    if !has_schema || !has_seed || !has_config || !has_faults || !has_violation || !has_minimal || !has_runs || !has_trace_hash {
+        fail CliError.InvalidConfig {
+            message: "invalid plan JSON: missing required field(s) (need schema, seed, config, faults, violation, minimal, runs, trace_hash)",
+        }
+    }
+
+    Plan {
+        seed: seed_val,
+        cfg: cfg_val,
+        faults: faults_val,
+        violation: viol_val,
+        minimal: minimal_val,
+        runs: runs_val,
+        trace_hash: trace_hash_val,
+    }
+}

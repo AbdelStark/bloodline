@@ -1,0 +1,242 @@
+namespace bloodline_cli
+
+test "plan codec round-trips bloodline.plan/1 with deterministic bytes" {
+    let cfg = bloodline.Config.profile(.Raft, .Default)
+    cfg.bug = 1u8
+    let faults = Vec.new<u64>()
+    faults.push(360569445166350345u64)
+    faults.push(72057594037927937u64)
+
+    let p = Plan {
+        seed: 42u64,
+        cfg: cfg.clone(),
+        faults,
+        violation: PlanViolation {
+            kind: 1u8,
+            name: "TwoLeaders",
+            event_index: 913u64,
+        },
+        minimal: true,
+        runs: 214u32,
+        trace_hash: 0x06d5573923c6cdfcu64,
+    }
+
+    let j1 = encode_plan(p)
+    let j2 = encode_plan(p)
+    assert j1 == j2
+
+    let decoded = match try decode_plan(j1) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert decoded.seed == 42u64
+    assert decoded.cfg == cfg
+    assert decoded.faults.len() == 2u64
+    // Sorted ascending on encode/decode.
+    assert decoded.faults[0] == 72057594037927937u64
+    assert decoded.faults[1] == 360569445166350345u64
+    assert decoded.violation.kind == 1u8
+    assert decoded.violation.name == "TwoLeaders"
+    assert decoded.violation.event_index == 913u64
+    assert decoded.minimal
+    assert decoded.runs == 214u32
+    assert decoded.trace_hash == 0x06d5573923c6cdfcu64
+    assert encode_plan(decoded) == j1
+}
+
+test "plan decoder rejects numeric seed and numeric fault IDs (RFC-0008)" {
+    let cfg = bloodline.Config.profile(.Raft, .Default)
+    let b64 = bloodline.Config.encode_base64url(cfg)
+
+    // 1. Numeric seed (42 instead of "42") must fail with EXIT_INVALID (2).
+    let bad_seed = "{\"schema\":\"bloodline.plan/1\",\"seed\":42,\"config\":\"${b64}\",\"faults\":[\"1\"],\"violation\":{\"kind\":1,\"name\":\"TwoLeaders\",\"event_index\":10},\"minimal\":true,\"runs\":5,\"trace_hash\":\"06d5573923c6cdfc\"}"
+    match try decode_plan(bad_seed) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+
+    // 2. Numeric fault element ([1] instead of ["1"]) must fail with EXIT_INVALID (2).
+    let bad_fault = "{\"schema\":\"bloodline.plan/1\",\"seed\":\"42\",\"config\":\"${b64}\",\"faults\":[360569445166350345],\"violation\":{\"kind\":1,\"name\":\"TwoLeaders\",\"event_index\":10},\"minimal\":true,\"runs\":5,\"trace_hash\":\"06d5573923c6cdfc\"}"
+    match try decode_plan(bad_fault) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+
+    // 3. Unknown schema must fail with EXIT_INVALID (2).
+    let bad_schema = "{\"schema\":\"bloodline.plan/2\",\"seed\":\"42\",\"config\":\"${b64}\",\"faults\":[],\"violation\":{\"kind\":1,\"name\":\"TwoLeaders\",\"event_index\":10},\"minimal\":true,\"runs\":5,\"trace_hash\":\"06d5573923c6cdfc\"}"
+    match try decode_plan(bad_schema) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+
+    // 4. Trailing garbage must fail with EXIT_INVALID (2).
+    let trailing = "{\"schema\":\"bloodline.plan/1\",\"seed\":\"42\",\"config\":\"${b64}\",\"faults\":[],\"violation\":{\"kind\":1,\"name\":\"TwoLeaders\",\"event_index\":10},\"minimal\":true,\"runs\":5,\"trace_hash\":\"06d5573923c6cdfc\"} extra"
+    match try decode_plan(trailing) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+}
+
+test "parse_shrink_args and parse_replay_args --plan mutual exclusivity" {
+    let s_args = [
+        "--protocol",
+        "raft",
+        "--profile",
+        "default",
+        "--bug",
+        "vote-amnesia",
+        "--seed",
+        "26",
+        "--max-runs",
+        "500",
+        "--out",
+        "/tmp/p.json",
+        "--json",
+    ]
+    let s_opts = match try parse_shrink_args(s_args) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert s_opts.seed == 26u64
+    assert s_opts.max_runs == 500u32
+    assert s_opts.out_path == Option.Some("/tmp/p.json")
+    assert s_opts.json
+
+    // --plan alone succeeds.
+    let p_opts = match try parse_replay_args(["--plan", "/tmp/p.json", "--json"]) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert p_opts.plan_path == Option.Some("/tmp/p.json")
+    assert p_opts.json
+
+    // --plan combined with --seed must fail with EXIT_INVALID (2).
+    match try parse_replay_args(["--plan", "/tmp/p.json", "--seed", "7"]) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+
+    // --plan combined with --profile must fail with EXIT_INVALID (2).
+    match try parse_replay_args(["--plan", "/tmp/p.json", "--profile", "storm"]) {
+        .Ok(_) => assert false,
+        .Err(err) => assert CliError.exit_code(err) == EXIT_INVALID,
+    }
+}
+
+test "shrink and replay --plan round-trip, hash mismatch exit 11, unused faults, and passing seed exit 12" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        // 1. Passing seed to shrink exits with CliError.NoViolation (EXIT_NO_VIOLATION = 12).
+        match try execute_shrink(["--protocol", "echo", "--profile", "calm", "--seed", "1", "--set", "max_events=200"]) {
+            .Ok(_) => assert false,
+            .Err(err) => assert CliError.exit_code(err) == EXIT_NO_VIOLATION,
+        }
+
+        // 2. Shrink Raft VoteAmnesia storm seed 274 to a plan file, then replay --plan.
+        let base_dir = "/tmp/bloodline_shrink_test"
+        match try std.sys.Fs.make_dir_all(base_dir) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let plan_file = "${base_dir}/raft_va_274.plan.json"
+        let code_shrink = match try execute_shrink([
+            "--protocol",
+            "raft",
+            "--profile",
+            "storm",
+            "--nodes",
+            "3",
+            "--bug",
+            "vote-amnesia",
+            "--set",
+            "max_events=5000",
+            "--seed",
+            "274",
+            "--out",
+            plan_file.clone(),
+        ]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                99u8
+            },
+        }
+        assert code_shrink == EXIT_VIOLATION
+
+        let plan_bytes = match try std.sys.Fs.read(plan_file) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        let plan_text = match try std.text.from_utf8(plan_bytes) {
+            .Ok(t) => t,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+        let plan = match try decode_plan(plan_text) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert plan.seed == 274u64
+        assert plan.minimal
+        assert plan.violation.kind == 1u8
+        assert plan.violation.name == "TwoLeaders"
+
+        // Replay the plan file -> exits 10 (EXIT_VIOLATION) with exact hash match.
+        let code_replay = match try execute_replay(["--plan", plan_file.clone()]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                99u8
+            },
+        }
+        assert code_replay == EXIT_VIOLATION
+
+        // 3. Mutated trace_hash in plan -> fails with CliError.Nondeterminism (exit 11).
+        let bad_plan = Plan {
+            seed: plan.seed,
+            cfg: plan.cfg,
+            faults: plan.faults.clone(),
+            violation: plan.violation,
+            minimal: plan.minimal,
+            runs: plan.runs,
+            trace_hash: plan.trace_hash ^ 1u64,
+        }
+        let bad_file = "${base_dir}/raft_va_274_bad_hash.plan.json"
+        write_file_atomic(bad_file, std.bytes.of_str(encode_plan(bad_plan)))?
+        match try execute_replay(["--plan", bad_file.clone()]) {
+            .Ok(_) => assert false,
+            .Err(err) => assert CliError.exit_code(err) == EXIT_NONDETERMINISM,
+        }
+
+        // 4. Unused plan fault detection.
+        let plan_ids = Vec.new<u64>()
+        plan_ids.push(10u64)
+        plan_ids.push(20u64)
+        plan_ids.push(30u64)
+        let fired = Vec.new<bloodline.FiredFault>()
+        fired.push(bloodline.FiredFault { id: 10u64, epoch: 1u64 })
+        fired.push(bloodline.FiredFault { id: 30u64, epoch: 2u64 })
+        let unused = find_unused_plan_faults(plan_ids, fired)
+        assert unused.len() == 1u64
+        assert unused[0] == 20u64
+
+        let _ = try std.sys.Fs.remove(plan_file)
+        let _ = try std.sys.Fs.remove(bad_file)
+    }
+}
