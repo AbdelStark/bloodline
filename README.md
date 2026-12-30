@@ -15,6 +15,8 @@ Pre-alpha (`v0.1` in active development). There is no stability guarantee before
 
 ## Specification
 
+The [website](https://abdelstark.github.io/bloodline/) shows recorded runs of the Lean model and has the guides.
+
 The authoritative design lives in [SPEC.md](SPEC.md), the spec documents under [docs/spec/](docs/spec/00-overview.md), and the accepted RFCs under [docs/rfcs/](docs/rfcs/RFC-0001-effect-boundary.md).
 
 ## Workspace layout

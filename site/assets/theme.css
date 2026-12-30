@@ -1,0 +1,7 @@
+/* bloodline: chart paper in negative. Fine blue grid, thin pens, time runs to the right. */
+::selection { background: var(--structure); color: var(--ground); }
+.top { border-bottom: 1px solid var(--rule); }
+.docs main { background-image: linear-gradient(to right, color-mix(in srgb, var(--structure) 9%, transparent) 1px, transparent 1px); background-size: 4rem 100%; background-position: -1px 0; }
+.docs main > *, .docs article pre, .docs article :not(pre) > code { background-color: transparent; }
+pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); border-left: 0; }
+.docs article pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); }
