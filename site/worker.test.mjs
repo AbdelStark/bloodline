@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { PROTOCOL, encodeConfig, makeProfile } from './play/config.js'
 import { decodeLog } from './play/log.js'
 import { WasmEngine } from './play/engine.js'
-import { createWorkerHandler } from './play/worker.js'
+import { createVersionedEngineLoader, createWorkerHandler, resolveEngineUrl } from './play/worker.js'
+import { encodeBase64Url, peekConfigVersion } from './play/url.js'
 import { SimulationClient } from './play/client.js'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -214,4 +215,61 @@ test('SimulationClient terminates and replaces a hung worker on timeout, then se
   } finally {
     client.dispose()
   }
+})
+
+test('versioned engine manifest dispatches v1 and v2 independently and rejects unknown versions cleanly', async () => {
+  const manifest = {
+    schema: 'bloodline.engine-manifest/1',
+    versions: {
+      1: { path: './v1/bloodline.wasm', bytes: 100, sha256: 'aaa' },
+      2: { path: './v2/bloodline.wasm', bytes: 200, sha256: 'bbb' },
+    },
+  }
+  const baseUrl = 'https://abdelstark.github.io/bloodline/play/worker.js'
+  assert.equal(resolveEngineUrl(manifest, 1, baseUrl).href, 'https://abdelstark.github.io/bloodline/play/engine/v1/bloodline.wasm')
+  assert.equal(resolveEngineUrl(manifest, 2, baseUrl).href, 'https://abdelstark.github.io/bloodline/play/engine/v2/bloodline.wasm')
+  assert.throws(
+    () => resolveEngineUrl(manifest, 99, baseUrl),
+    (err) => err.code === 'UnknownConfigVersion' && err.message.includes('99'),
+  )
+
+  const loadedUrls = []
+  const getEngine = createVersionedEngineLoader({
+    loadManifest: async () => manifest,
+    loadEngine: async (url, ver) => {
+      loadedUrls.push(url.href)
+      return { version: ver, url: url.href }
+    },
+    baseUrl,
+  })
+
+  const e1 = await getEngine(1)
+  const e2 = await getEngine(2)
+  const e1Again = await getEngine(1)
+  assert.equal(e1.version, 1)
+  assert.equal(e2.version, 2)
+  assert.equal(e1Again, e1)
+  assert.deepEqual(loadedUrls, [
+    'https://abdelstark.github.io/bloodline/play/engine/v1/bloodline.wasm',
+    'https://abdelstark.github.io/bloodline/play/engine/v2/bloodline.wasm',
+  ])
+
+  await assert.rejects(() => getEngine(99), (err) => err.code === 'UnknownConfigVersion')
+
+  // Unknown version config bytes sent to worker return structured UnknownConfigVersion error.
+  const posted = []
+  const handler = createWorkerHandler({
+    getEngine,
+    postMessage: (msg) => posted.push(msg),
+  })
+  const v99Bytes = encodeConfig(makeProfile(PROTOCOL.ECHO, 'calm'))
+  v99Bytes[0] = 99
+  assert.equal(peekConfigVersion(encodeBase64Url(v99Bytes)), 99)
+
+  await handler({ id: 1, seed: 1n, config: v99Bytes })
+  assert.equal(posted.length, 1)
+  assert.equal(posted[0].ok, false)
+  assert.equal(posted[0].error, 'config')
+  assert.equal(posted[0].code, 'UnknownConfigVersion')
+  assert.ok(posted[0].detail.includes('99'))
 })

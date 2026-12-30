@@ -118,9 +118,16 @@ test('required routes and live benchmark figures from bench/baseline.json are re
       'sitemap.xml',
       'data/build.json',
       'data/baseline.json',
+      'play/engine/manifest.json',
     ]) {
       assert.ok(existsSync(join(dir, rel)), `missing expected output ${rel}`)
     }
+
+    const manifest = JSON.parse(readFileSync(join(dir, 'play/engine/manifest.json'), 'utf8'))
+    const buildMeta = JSON.parse(readFileSync(join(dir, 'data/build.json'), 'utf8'))
+    assert.equal(manifest.schema, 'bloodline.engine-manifest/1')
+    assert.equal(manifest.versions['1'].path, './v1/bloodline.wasm')
+    assert.equal(manifest.versions['1'].sha256, buildMeta.modules['play/engine/v1/bloodline.wasm'].sha256)
 
     const baseline = JSON.parse(readFileSync(join(root, 'bench/baseline.json'), 'utf8'))
     const raft3Default = baseline.results.find(

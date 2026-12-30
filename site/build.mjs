@@ -82,6 +82,34 @@ export function buildSite({ root = defaultRoot, dist = join(root, 'site-dist'), 
   }
   write('data/build.json', JSON.stringify({ project: site.name, commit, drawn, blood: toolchain, modules }, null, 2) + '\n')
 
+  // Emit play/engine/manifest.json mapping every released config version v<N> to its module (RFC-0006, RFC-0014).
+  const engineDir = join(dist, 'play/engine')
+  if (existsSync(engineDir)) {
+    const versionNums = readdirSync(engineDir)
+      .map((name) => name.match(/^v([1-9]\d*)$/))
+      .filter(Boolean)
+      .map((m) => Number(m[1]))
+      .sort((a, b) => a - b)
+    const versions = {}
+    for (const v of versionNums) {
+      const modRel = `v${v}/bloodline.wasm`
+      const modFull = join(engineDir, modRel)
+      if (!existsSync(modFull)) continue
+      const bytes = readFileSync(modFull)
+      versions[String(v)] = {
+        path: `./${modRel}`,
+        bytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      }
+    }
+    if (Object.keys(versions).length > 0) {
+      write(
+        'play/engine/manifest.json',
+        JSON.stringify({ schema: 'bloodline.engine-manifest/1', versions }, null, 2) + '\n',
+      )
+    }
+  }
+
   // The pages of the documentation, in reading order. `source` is a path in the repository.
   const sections = site.docs.map(({ title, pages, folder, out }) => ({
     title,

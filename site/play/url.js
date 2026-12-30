@@ -127,6 +127,25 @@ export function encodeChaos(configOrBytes) {
   return encodeBase64Url(bytes)
 }
 
+export function peekConfigVersion(chaosOrBytes) {
+  if (chaosOrBytes instanceof Uint8Array) {
+    if (chaosOrBytes.byteLength < 1) {
+      throw new LinkError('InvalidChaosLength', 'config bytes are empty')
+    }
+    return chaosOrBytes[0]
+  }
+  if (typeof chaosOrBytes === 'string') {
+    if (chaosOrBytes.length !== CHAOS_B64URL_LENGTH) {
+      throw new LinkError('InvalidChaosLength', `chaos must be ${CHAOS_B64URL_LENGTH} base64url characters, got ${chaosOrBytes.length}`, {
+        got: chaosOrBytes.length,
+      })
+    }
+    const bytes = decodeBase64Url(chaosOrBytes)
+    return bytes[0]
+  }
+  throw new LinkError('MissingChaos', 'chaos parameter is required')
+}
+
 export function decodeChaos(raw) {
   if (typeof raw !== 'string') {
     throw new LinkError('MissingChaos', 'chaos parameter is required')
