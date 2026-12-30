@@ -236,3 +236,53 @@ test('G-WORKFLOW catches pull_request_target, unpinned actions, and missing read
   const wfViolations = result.violations.filter((v) => v.gate === 'G-WORKFLOW');
   assert.equal(wfViolations.length, 3);
 });
+
+test('real ci.yml deploy job gates on all 8 required jobs, scopes write permissions, and never runs on PRs', () => {
+  const ciPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '.github/workflows/ci.yml');
+  const ci = fs.readFileSync(ciPath, 'utf8');
+
+  const deployIdx = ci.indexOf('\n  deploy:\n');
+  assert.ok(deployIdx > 0, 'ci.yml must define a deploy job');
+  const beforeDeploy = ci.slice(0, deployIdx);
+  const deployBlock = ci.slice(deployIdx);
+
+  // Write permissions must be scoped strictly to deploy.
+  assert.equal(/pages:\s*write/.test(beforeDeploy), false, 'pages: write must not appear outside deploy');
+  assert.equal(/id-token:\s*write/.test(beforeDeploy), false, 'id-token: write must not appear outside deploy');
+  assert.match(deployBlock, /pages:\s*write/);
+  assert.match(deployBlock, /id-token:\s*write/);
+
+  // deploy must only run on refs/heads/main (push or workflow_dispatch), never on pull_request or feature branches.
+  const ifLine = deployBlock.match(/^\s+if:\s*(.+)$/m)?.[1] ?? '';
+  assert.equal(
+    ifLine,
+    "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
+    `unexpected deploy if: ${ifLine}`,
+  );
+  assert.equal(ifLine.includes('pull_request'), false, 'deploy must never run on pull_request');
+
+  // deploy.needs must contain all 8 required gate jobs.
+  const needsMatch = deployBlock.match(/^\s+needs:\n((?:\s+-\s+\S+\n)+)/m);
+  assert.ok(needsMatch, 'deploy must declare needs list');
+  const needs = [...needsMatch[1].matchAll(/-\s+(\S+)/g)].map((m) => m[1]);
+  for (const required of ['spec', 'build-test', 'gates', 'wasm', 'conformance', 'safety', 'site', 'docs']) {
+    assert.ok(needs.includes(required), `deploy.needs is missing required gate job: ${required}`);
+  }
+
+  // Concurrency and SHA-pinned deploy action.
+  assert.match(deployBlock, /group:\s*pages/);
+  assert.match(deployBlock, /cancel-in-progress:\s*false/);
+  assert.match(deployBlock, /actions\/deploy-pages@[0-9a-f]{40}/);
+
+  // site job must run build, unit tests, and Chromium/Firefox browser tests before uploading site-dist.
+  const siteIdx = ci.indexOf('\n  site:\n');
+  const benchIdx = ci.indexOf('\n  bench:\n');
+  assert.ok(siteIdx > 0 && benchIdx > siteIdx, 'ci.yml must define site job before bench');
+  const siteBlock = ci.slice(siteIdx, benchIdx);
+  const buildPos = siteBlock.indexOf('node site/build.mjs');
+  const unitPos = siteBlock.indexOf("node --test 'site/*.test.mjs'");
+  const browserPos = siteBlock.indexOf('node site/browser.spec.mjs');
+  const uploadPos = siteBlock.indexOf('actions/upload-pages-artifact@');
+  assert.ok(buildPos > 0 && unitPos > buildPos && browserPos > unitPos && uploadPos > browserPos, 'site job steps out of order');
+  assert.match(siteBlock, /path:\s*site-dist/);
+});
