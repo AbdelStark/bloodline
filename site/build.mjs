@@ -139,7 +139,7 @@ export function buildSite({ root = defaultRoot, dist = join(root, 'site-dist'), 
 <link rel="stylesheet" href="${up}assets/tokens.css">
 <link rel="stylesheet" href="${up}assets/base.css">
 ${css.map((f) => `<link rel="stylesheet" href="${up}assets/${f}">`).join('\n')}
-${scripts.map((f) => `<script type="module" src="${up}js/${f}"></script>`).join('\n')}
+${scripts.map((f) => `<script type="module" src="${f.startsWith('./') ? f : `${up}js/${f}`}"></script>`).join('\n')}
 </head>`
   }
 
