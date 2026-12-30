@@ -62,3 +62,24 @@ jobs:
 
       - name: Check documentation links and anchors
         run: node scripts/check-links.mjs
+
+  gates:
+    name: gates
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Run conformance script tests
+        run: node --test 'conformance/*.test.mjs'
+
+      - name: Run source gates and workflow linter
+        run: node conformance/gates.mjs
