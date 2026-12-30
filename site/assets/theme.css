@@ -7,3 +7,12 @@ pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); border
 .docs article pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); }
 .docs main > article.page { max-width: 58rem; padding: 0 var(--gutter); margin: 0 auto; }
 .docs article.page .table { overflow-x: auto; }
+.bench-chart-wrap { border: 1px solid var(--rule); background: color-mix(in srgb, var(--structure) 4%, var(--ground)); padding: 1rem; margin: 1rem 0 1.5rem; overflow-x: auto; }
+.bench-chart { display: block; width: 100%; height: auto; }
+.bench-chart .chart-legend { font: 400 11.5px var(--font-mono); fill: var(--quiet); }
+.bench-chart .chart-label { font: 600 12px var(--font-mono); fill: var(--text); }
+.bench-chart .chart-val { font: 500 11.5px var(--font-mono); fill: var(--structure); }
+.bench-chart .bar-native { fill: var(--structure); }
+.bench-chart .bar-wasm { fill: color-mix(in srgb, var(--structure) 45%, var(--ground)); stroke: var(--structure); stroke-width: 1; }
+.bench-chart .bar-whisker { stroke: var(--text); stroke-width: 2; }
+.bench-chart .gauge-track { fill: color-mix(in srgb, var(--structure) 12%, var(--ground)); stroke: var(--rule); stroke-width: 1; }

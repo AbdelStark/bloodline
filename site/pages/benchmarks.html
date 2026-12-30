@@ -1,6 +1,6 @@
 <article class="page">
-<h1>Benchmarks</h1>
-<p>Every figure on this page is read at build time from <a href="{{up}}data/baseline.json"><code>bench/baseline.json</code></a>. No number is typed by hand.</p>
+<h1>Benchmarks and proof status</h1>
+<p>Every figure on this page is generated at build time from <a href="{{up}}data/baseline.json"><code>bench/baseline.json</code></a> (<code>bloodline.bench/1</code>), <code>spec/Bloodline/Audit.lean</code>, and <code>conformance/golden.tsv</code>. No number is typed by hand.</p>
 
 <h2>Baseline conditions</h2>
 <ul>
@@ -10,23 +10,33 @@
 <li>Budget and floor rules: <a href="{{up}}docs/spec/08-performance-budget.html">Performance budget</a> and <a href="{{up}}docs/rfcs/RFC-0015-benchmarks.html">RFC-0015</a></li>
 </ul>
 
-<h2>Headline figures</h2>
-<ul>
-<li>Native 3-node Raft (default profile): <strong>{{bench_raft3_default_eps}} events/s</strong></li>
-<li>Native 3-node Raft (calm profile): <strong>{{bench_raft3_calm_eps}} events/s</strong></li>
-<li>Native 5-node Raft (storm profile): <strong>{{bench_raft5_storm_eps}} events/s</strong></li>
-<li>Native Vein recovery (storm profile): <strong>{{bench_vein1_storm_eps}} events/s</strong></li>
-<li>WebAssembly 3-node Raft (default profile): <strong>{{bench_wasm_raft3_default_eps}} events/s</strong></li>
-<li>Freestanding WebAssembly module size: <strong>{{bench_wasm_gzip_kib}} KiB</strong> ({{bench_wasm_gzip_bytes}} B gzipped)</li>
-<li>Shrink time (vote amnesia): <strong>{{bench_shrink_vote_ms}} ms</strong>; shrink time (ack before fsync): <strong>{{bench_shrink_fsync_ms}} ms</strong></li>
-</ul>
+<h2>Throughput chart (events/s, native vs WebAssembly)</h2>
+<div class="bench-chart-wrap">
+{{bench_throughput_svg}}
+</div>
+
+<h2>WebAssembly module size vs 200 KiB budget</h2>
+<div class="bench-chart-wrap">
+{{bench_wasm_gauge_svg}}
+</div>
 
 <h2>Full baseline table</h2>
 <div class="table">
 <table>
-<thead><tr><th scope="col">Workload</th><th scope="col">Target</th><th scope="col">Metric</th><th scope="col">Median</th><th scope="col">Trace hash</th></tr></thead>
+<thead><tr><th scope="col">Workload</th><th scope="col">Target</th><th scope="col">Metric</th><th scope="col">Median</th><th scope="col">Spread (Q1-Q3)</th><th scope="col">Trace hash</th></tr></thead>
 <tbody>
 {{bench_rows}}
+</tbody>
+</table>
+</div>
+
+<h2>Lean 4 proof audit and conformance</h2>
+<p>The Lean 4 model has <strong>{{proof_theorem_count}} audited theorems</strong> in <code>spec/Bloodline/Audit.lean</code> (all checked by the <code>spec</code> CI job for standard axioms only, with zero <code>sorry</code>). Theorems are about the Lean model, not the Blood engine. Conformance checks <strong>{{golden_run_count}} golden runs</strong> (including {{golden_violation_count}} planted-bug violations) byte for byte across Lean, native, and WebAssembly.</p>
+<div class="table">
+<table>
+<thead><tr><th scope="col">Area</th><th scope="col">Theorem</th><th scope="col">Axiom audit</th></tr></thead>
+<tbody>
+{{proof_theorem_rows}}
 </tbody>
 </table>
 </div>
