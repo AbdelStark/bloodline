@@ -373,7 +373,15 @@ priv fn finalize_replay(
     let decoded_records = if opts.print_range.is_some() || res1.violation.is_some() {
         match try bloodline.decode_log(res1.log) {
             .Ok(ev_log) => ev_log.records,
-            .Err(_) => Vec.new<bloodline.LogRecord>(),
+            .Err(err) => match err {
+                .Length { got: _ }
+                | .BadMagic
+                | .BadVersion { got: _ }
+                | .BadFlags { got: _ }
+                | .BadConfig { err: _ }
+                | .UnknownKind { index: _, got: _ }
+                | .MissingEnd => Vec.new<bloodline.LogRecord>(),
+            },
         }
     } else {
         Vec.new<bloodline.LogRecord>()

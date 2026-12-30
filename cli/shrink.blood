@@ -117,7 +117,8 @@ priv fn ensure_shrink_protocol_available(cfg: bloodline.Config) fails { CliError
 priv fn shrink_run_checked(cfg: bloodline.Config, seed: u64, filter: bloodline.FaultFilter) -> bloodline.RunResult {
     match try bloodline_examples.run_protocol(cfg, seed, filter, false) {
         .Ok(r) => r,
-        .Err(_) => bloodline.RunResult {
+        .Err(err) => match err {
+            .NotAvailable { protocol: _ } => bloodline.RunResult {
             violation: Option.None<bloodline.Violation>,
             end: bloodline.EndReason.Budget,
             steps: 0u64,
@@ -126,6 +127,7 @@ priv fn shrink_run_checked(cfg: bloodline.Config, seed: u64, filter: bloodline.F
             faults: Vec.new<bloodline.FiredFault>(),
             trace_hash: 0u64,
             log: Vec.new<u8>(),
+            },
         },
     }
 }
@@ -160,8 +162,10 @@ pub fn execute_shrink(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     let verify_filter = bloodline.FaultFilter.Only { ids: shrink_res.faults.clone() }
     let verify_res = match try bloodline_examples.run_protocol(opts.cfg, seed, verify_filter, true) {
         .Ok(r) => r,
-        .Err(_) => fail CliError.InvalidConfig {
-            message: "protocol code ${opts.cfg.protocol} is not available yet (supported: echo, raft)",
+        .Err(err) => match err {
+            .NotAvailable { protocol } => fail CliError.InvalidConfig {
+                message: "protocol code ${protocol} is not available yet (supported: echo, raft)",
+            },
         },
     }
     let verify_viol = match verify_res.violation {
@@ -180,7 +184,15 @@ pub fn execute_shrink(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 
     let decoded_records = match try bloodline.decode_log(verify_res.log) {
         .Ok(ev_log) => ev_log.records,
-        .Err(_) => Vec.new<bloodline.LogRecord>(),
+        .Err(err) => match err {
+            .Length { got: _ }
+            | .BadMagic
+            | .BadVersion { got: _ }
+            | .BadFlags { got: _ }
+            | .BadConfig { err: _ }
+            | .UnknownKind { index: _, got: _ }
+            | .MissingEnd => Vec.new<bloodline.LogRecord>(),
+        },
     }
     let (ev_idx, _t_us) = violation_location(decoded_records)
 

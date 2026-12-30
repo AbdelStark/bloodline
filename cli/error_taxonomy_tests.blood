@@ -1,0 +1,246 @@
+namespace bloodline_cli
+
+priv fn splitmix_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15u64)
+    let z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn mutate_bytes(base: [u8], mut rng: u64) -> Vec<u8> {
+    let kind = splitmix_next(mut rng) % 6u64
+    let out = Vec.new<u8>()
+    let n = base.len()
+    if kind == 0u64 && n > 0u64 {
+        // Truncate to a random prefix.
+        let cut = splitmix_next(mut rng) % n
+        let i: u64 = 0u64
+        while i < cut {
+            out.push(base[i])
+            i += 1u64
+        }
+        return out
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out.push(base[i])
+        i += 1u64
+    }
+    if kind == 1u64 {
+        // Append 1..16 random trailing bytes.
+        let extra = (splitmix_next(mut rng) % 16u64) + 1u64
+        let k: u64 = 0u64
+        while k < extra {
+            out.push((splitmix_next(mut rng) & 0xFFu64).to_u8())
+            k += 1u64
+        }
+    } else if kind == 2u64 && out.len() > 0u64 {
+        // Flip 1..4 random bytes in place.
+        let flips = (splitmix_next(mut rng) % 4u64) + 1u64
+        let k: u64 = 0u64
+        while k < flips {
+            let pos = splitmix_next(mut rng) % out.len()
+            let mask = ((splitmix_next(mut rng) % 255u64) + 1u64).to_u8()
+            out[pos] = out[pos] ^ mask
+            k += 1u64
+        }
+    } else if kind == 3u64 && out.len() > 0u64 {
+        // Overwrite a random byte with 0x00 or 0xFF.
+        let pos = splitmix_next(mut rng) % out.len()
+        out[pos] = if (splitmix_next(mut rng) & 1u64) == 0u64 { 0u8 } else { 255u8 }
+    } else if kind == 4u64 && out.len() > 8u64 {
+        // Overwrite header/prefix byte (0..8) to exercise magic/version/schema checks.
+        let pos = splitmix_next(mut rng) % 8u64
+        out[pos] = (splitmix_next(mut rng) & 0xFFu64).to_u8()
+    } else {
+        // Completely random short buffer (0..96 bytes).
+        let rand_buf = Vec.new<u8>()
+        let len = splitmix_next(mut rng) % 97u64
+        let k: u64 = 0u64
+        while k < len {
+            rand_buf.push((splitmix_next(mut rng) & 0xFFu64).to_u8())
+            k += 1u64
+        }
+        return rand_buf
+    }
+    out
+}
+
+test "ERR-4: 10,000 deterministic mutated configs return typed ConfigError and never trap" {
+    let base_cfg = bloodline.Config.profile(.Raft, .Default)
+    let base_bytes = bloodline.Config.encode(base_cfg)
+    let base_b64 = bloodline.Config.encode_base64url(base_cfg)
+    let base_b64_bytes = std.bytes.of_str(base_b64)
+
+    let rng: u64 = 0xE440_0001u64
+    let raw_errors: u64 = 0u64
+    let b64_errors: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        // 1. Mutate raw 80-byte config.
+        let mut_raw = mutate_bytes(base_bytes, mut rng)
+        match try bloodline.Config.decode(mut_raw) {
+            .Ok(_) => {},
+            .Err(err) => {
+                // Verify ERR-3 formatter handles every ConfigError variant without trapping.
+                let msg = format_config_error(err, base_cfg.protocol)
+                assert msg.len() > 0u64
+                raw_errors += 1u64
+            },
+        }
+
+        // 2. Mutate base64url config string.
+        let mut_b64_bytes = mutate_bytes(base_b64_bytes, mut rng)
+        match try std.text.from_utf8(mut_b64_bytes) {
+            .Ok(s) => {
+                match try bloodline.Config.decode_base64url(s) {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        let msg = format_config_error(err, base_cfg.protocol)
+                        assert msg.len() > 0u64
+                        b64_errors += 1u64
+                    },
+                }
+            },
+            .Err(_) => {
+                b64_errors += 1u64
+            },
+        }
+
+        i += 1u64
+    }
+    assert raw_errors > 5_000u64
+    assert b64_errors > 5_000u64
+}
+
+test "ERR-4: 10,000 deterministic mutated event logs return typed LogError and never trap" {
+    let cfg = bloodline.Config.profile(.Echo, .Calm)
+    cfg.max_events = 20u32
+    let run_res = match try bloodline_examples.run_protocol(cfg, 1u64, bloodline.FaultFilter.All, true) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let base_log = run_res.log
+    assert base_log.len() >= 96u64
+
+    let rng: u64 = 0xE440_0002u64
+    let log_errors: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        let mut_log = mutate_bytes(base_log, mut rng)
+        match try bloodline.decode_log(mut_log) {
+            .Ok(_) => {},
+            .Err(err) => {
+                match err {
+                    .Length { got: _ }
+                    | .BadMagic
+                    | .BadVersion { got: _ }
+                    | .BadFlags { got: _ }
+                    | .BadConfig { err: _ }
+                    | .UnknownKind { index: _, got: _ }
+                    | .MissingEnd => {
+                        log_errors += 1u64
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+    assert log_errors > 5_000u64
+}
+
+test "ERR-4: 10,000 deterministic mutated plan JSON inputs return typed CliError and never trap" {
+    let cfg = bloodline.Config.profile(.Raft, .Storm)
+    cfg.bug = 2u8
+    let faults = Vec.new<u64>()
+    faults.push(72339069014638687u64)
+    faults.push(504403158265495554u64)
+    let plan = Plan {
+        seed: 5u64,
+        cfg,
+        faults,
+        violation: PlanViolation {
+            kind: 4u8,
+            name: "CommittedEntryLost",
+            event_index: 3262u64,
+        },
+        minimal: true,
+        runs: 175u32,
+        trace_hash: 0x9bf2f921cb722a37u64,
+    }
+    let base_json = encode_plan(plan)
+    let base_bytes = std.bytes.of_str(base_json)
+
+    let rng: u64 = 0xE440_0003u64
+    let plan_errors: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10_000u64 {
+        let mut_bytes = mutate_bytes(base_bytes, mut rng)
+        match try std.text.from_utf8(mut_bytes) {
+            .Ok(s) => {
+                match try decode_plan(s) {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        assert CliError.exit_code(err) == EXIT_INVALID
+                        assert CliError.format(err).len() > 0u64
+                        plan_errors += 1u64
+                    },
+                }
+            },
+            .Err(_) => {
+                plan_errors += 1u64
+            },
+        }
+        i += 1u64
+    }
+    assert plan_errors > 8_000u64
+}
+
+test "ERR-6: budget-limited shrink summary says budget-limited and failed atomic write leaves no partial file" {
+    let cfg = bloodline.Config.profile(.Raft, .Storm)
+    cfg.bug = 2u8
+    let faults = Vec.new<u64>()
+    faults.push(1u64)
+    let partial = Plan {
+        seed: 5u64,
+        cfg,
+        faults,
+        violation: PlanViolation {
+            kind: 4u8,
+            name: "CommittedEntryLost",
+            event_index: 100u64,
+        },
+        minimal: false,
+        runs: 1u32,
+        trace_hash: 0x1234567890abcdefu64,
+    }
+    let summary = format_shrink_summary(partial, 10u64, "/tmp/partial.plan.json")
+    assert summary.contains("budget-limited")
+    let json = encode_plan(partial)
+    assert json.contains("\"minimal\":false")
+
+    provide { std.sys.SystemFs } {
+        let missing_target = "/tmp/bloodline_nonexistent_dir_err6_test/plan.json"
+        let tmp_sibling = atomic_temp_path(missing_target)
+        match try write_file_atomic(missing_target, std.bytes.of_str(json)) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert CliError.exit_code(err) == EXIT_IO
+                let msg = CliError.format(err)
+                assert msg.contains(missing_target)
+            },
+        }
+        match try std.sys.Fs.exists(missing_target) {
+            .Ok(b) => assert !b,
+            .Err(_) => {},
+        }
+        match try std.sys.Fs.exists(tmp_sibling) {
+            .Ok(b) => assert !b,
+            .Err(_) => {},
+        }
+    }
+}
