@@ -1,0 +1,258 @@
+namespace bloodline
+
+/// Disk sector size in bytes (RFC-0004).
+pub const SECTOR: u64 = 512u64
+
+/// Maximum file size in bytes (16 MiB, RFC-0004).
+pub const FILE_MAX: u64 = 16_777_216u64
+
+/// Number of files per node (`0..3`, RFC-0004).
+pub const MAX_FILES: u64 = 4u64
+
+/// One unsynced sector-bounded write fragment (RFC-0004).
+@derive(Eq, Show)
+pub struct Fragment {
+    ordinal: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+/// Crash fate of one pending fragment (RFC-0004).
+@derive(Copy, Eq, Show)
+pub enum FragmentFate {
+    Keep,
+    Lose,
+    Tear { prefix_len: u64 },
+}
+
+/// Disk fault metadata emitted during crash resolution or rollback.
+@derive(Copy, Eq, Show)
+pub struct DiskFaultEvent {
+    fault_kind: u8,
+    id: u64,
+    param: u64,
+}
+
+/// Per-file crash-consistent disk state (RFC-0004).
+@derive(Eq, Show)
+pub struct SimFile {
+    durable: Vec<u8>,
+    volatile: Vec<u8>,
+    pending: Vec<Fragment>,
+    history: Vec<Vec<u8>>,
+}
+
+/// Create an empty file with no durable bytes, no pending fragments, and no rollback history.
+pub fn SimFile.new() -> SimFile {
+    SimFile {
+        durable: Vec.new<u8>(),
+        volatile: Vec.new<u8>(),
+        pending: Vec.new<Fragment>(),
+        history: Vec.new<Vec<u8>>(),
+    }
+}
+
+priv fn apply_bytes_at(mut img: Vec<u8>, offset: u64, src: [u8], take_len: u64) {
+    if take_len == 0u64 {
+        return
+    }
+    let end = offset + take_len
+    if end > img.len() {
+        img.resize_u8(end, 0u8)
+    }
+    for i in 0u64..take_len {
+        img[offset + i] = src[i]
+    }
+}
+
+/// Split `bytes` at 512-byte sector boundaries starting at `offset`, assigning ascending ordinals.
+pub fn split_sectors(ordinal: u64, offset: u64, bytes: [u8]) -> (Vec<Fragment>, u64) {
+    let frags = Vec.new<Fragment>()
+    let total = bytes.len()
+    let pos: u64 = 0u64
+    let cur_off = offset
+    let cur_ord = ordinal
+    while pos < total {
+        let rem_in_sector = SECTOR - (cur_off % SECTOR)
+        let left = total - pos
+        let chunk_len = if rem_in_sector < left { rem_in_sector } else { left }
+        let chunk = Vec.new<u8>()
+        for i in 0u64..chunk_len {
+            chunk.push(bytes[pos + i])
+        }
+        frags.push(Fragment { ordinal: cur_ord, offset: cur_off, bytes: chunk })
+        pos += chunk_len
+        cur_off += chunk_len
+        cur_ord += 1u64
+    }
+    (frags, cur_ord)
+}
+
+/// Buffered write at `offset`: splits at sector boundaries, appends to `pending`, and updates `volatile`.
+/// Returns the next fragment ordinal. An empty write creates no fragment.
+pub fn SimFile.write(mut f: SimFile, ordinal: u64, offset: u64, bytes: [u8]) -> u64 {
+    assert offset <= FILE_MAX && bytes.len() <= FILE_MAX - offset
+    if bytes.len() == 0u64 {
+        return ordinal
+    }
+    let (frags, next_ord) = split_sectors(ordinal, offset, bytes)
+    for frag in move frags {
+        apply_bytes_at(mut f.volatile, frag.offset, frag.bytes, frag.bytes.len())
+        f.pending.push(move frag)
+    }
+    next_ord
+}
+
+/// Read up to `len` bytes from `volatile` starting at `offset` (short at end of file).
+pub fn SimFile.read(f: SimFile, offset: u64, len: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let vlen = f.volatile.len()
+    if offset >= vlen || len == 0u64 {
+        return out
+    }
+    let avail = vlen - offset
+    let count = if len < avail { len } else { avail }
+    for i in 0u64..count {
+        out.push(f.volatile[offset + i])
+    }
+    out
+}
+
+/// Current volatile file size in bytes.
+pub fn SimFile.size(f: SimFile) -> u64 {
+    f.volatile.len()
+}
+
+/// Current durable file size in bytes.
+pub fn SimFile.durable_size(f: SimFile) -> u64 {
+    f.durable.len()
+}
+
+/// 64-bit FNV-1a digest of the durable image (used for `DiskImage` records).
+pub fn SimFile.durable_digest(f: SimFile) -> u64 {
+    fnv1a64(f.durable)
+}
+
+/// Flush all pending fragments into `durable`, optionally recording the prior durable image
+/// in the 4-entry rollback history (file 0 only when rollback is enabled).
+pub fn SimFile.fsync(mut f: SimFile, record_history: bool) {
+    if record_history {
+        f.history.push(f.durable.clone())
+        if f.history.len() > 4u64 {
+            let trimmed = Vec.new<Vec<u8>>()
+            let start = f.history.len() - 4u64
+            for i in start..f.history.len() {
+                trimmed.push(f.history[i].clone())
+            }
+            f.history = trimmed
+        }
+    }
+    f.durable = f.volatile.clone()
+    f.pending = Vec.new<Fragment>()
+}
+
+/// Resolve all pending fragments under an explicit fate schedule (for exhaustive testing).
+pub fn SimFile.crash_with_fates(mut f: SimFile, fates: [FragmentFate]) {
+    assert fates.len() == f.pending.len()
+    for i in 0u64..f.pending.len() {
+        let frag = f.pending[i]
+        match fates[i] {
+            .Keep => apply_bytes_at(mut f.durable, frag.offset, frag.bytes, frag.bytes.len()),
+            .Lose => {},
+            .Tear { prefix_len } => {
+                let n = if prefix_len < frag.bytes.len() { prefix_len } else { frag.bytes.len() }
+                apply_bytes_at(mut f.durable, frag.offset, frag.bytes, n)
+            },
+        }
+    }
+    f.pending = Vec.new<Fragment>()
+    f.volatile = f.durable.clone()
+}
+
+/// Decide the keyed crash fate of one pending fragment per RFC-0004#crash.
+pub fn keyed_fragment_fate(
+    seed: u64,
+    filter: FaultFilter,
+    node: u8,
+    lose_ppm: u32,
+    tear_ppm: u32,
+    frag: Fragment,
+) -> (FragmentFate, Option<DiskFaultEvent>) {
+    let lose_id = id_sector_lose(node, frag.ordinal)
+    if fault_fires(seed, filter, lose_id, lose_ppm) {
+        let ev = DiskFaultEvent {
+            fault_kind: DrawKind.code(DrawKind.SectorLose),
+            id: lose_id,
+            param: frag.ordinal,
+        }
+        return (FragmentFate.Lose, Option.Some(ev))
+    }
+    if frag.bytes.len() >= 2u64 {
+        let tear_id = id_sector_tear(node, frag.ordinal)
+        if fault_fires(seed, filter, tear_id, tear_ppm) {
+            let pref = 1u64 + below(draw(seed, tear_id, 1u64), frag.bytes.len() - 1u64)
+            let ev = DiskFaultEvent {
+                fault_kind: DrawKind.code(DrawKind.SectorTear),
+                id: tear_id,
+                param: pref,
+            }
+            return (FragmentFate.Tear { prefix_len: pref }, Option.Some(ev))
+        }
+    }
+    (FragmentFate.Keep, Option.None<DiskFaultEvent>)
+}
+
+/// Resolve all pending fragments using RFC-0002/RFC-0004 keyed fates.
+/// Returns emitted disk fault events in fragment issue order and sets `volatile = durable`.
+pub fn SimFile.crash_keyed(
+    mut f: SimFile,
+    seed: u64,
+    filter: FaultFilter,
+    node: u8,
+    lose_ppm: u32,
+    tear_ppm: u32,
+) -> Vec<DiskFaultEvent> {
+    let faults = Vec.new<DiskFaultEvent>()
+    let fates = Vec.new<FragmentFate>()
+    for i in 0u64..f.pending.len() {
+        let (fate, ev) = keyed_fragment_fate(seed, filter, node, lose_ppm, tear_ppm, f.pending[i])
+        fates.push(fate)
+        if ev is .Some(fe) {
+            faults.push(fe)
+        }
+    }
+    SimFile.crash_with_fates(mut f, fates)
+    faults
+}
+
+/// Optional snapshot rollback fault on file 0 (RFC-0004#rollback).
+/// Replaces `durable` and `volatile` with an older synced image, clears `history`, and returns fault info.
+pub fn SimFile.rollback(
+    mut f: SimFile,
+    seed: u64,
+    filter: FaultFilter,
+    node: u8,
+    incarnation: u64,
+    rollback_ppm: u32,
+) -> Option<DiskFaultEvent> {
+    if rollback_ppm == 0u32 || f.history.len() == 0u64 {
+        return Option.None<DiskFaultEvent>
+    }
+    let rb_id = id_rollback(node, incarnation)
+    if !fault_fires(seed, filter, rb_id, rollback_ppm) {
+        return Option.None<DiskFaultEvent>
+    }
+    let depth = 1u64 + below(draw(seed, rb_id, 1u64), 4u64)
+    let hlen = f.history.len()
+    let clamped = if depth < hlen { depth } else { hlen }
+    let restored = f.history[hlen - clamped].clone()
+    f.durable = restored.clone()
+    f.volatile = restored
+    f.pending = Vec.new<Fragment>()
+    f.history = Vec.new<Vec<u8>>()
+    Option.Some(DiskFaultEvent {
+        fault_kind: DrawKind.code(DrawKind.Rollback),
+        id: rb_id,
+        param: depth,
+    })
+}

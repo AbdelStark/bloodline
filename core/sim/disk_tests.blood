@@ -1,0 +1,231 @@
+namespace bloodline
+
+priv fn byte_at(img: [u8], idx: u64) -> u8 {
+    if idx < img.len() { img[idx] } else { 0u8 }
+}
+
+priv fn naive_apply_three(
+    durable: [u8],
+    f0: Fragment,
+    f1: Fragment,
+    f2: Fragment,
+    k0: u64,
+    k1: u64,
+    k2: u64,
+) -> Vec<u8> {
+    let out = durable.to_vec()
+    let frags: [Fragment; 3] = [
+        Fragment { ordinal: f0.ordinal, offset: f0.offset, bytes: f0.bytes.clone() },
+        Fragment { ordinal: f1.ordinal, offset: f1.offset, bytes: f1.bytes.clone() },
+        Fragment { ordinal: f2.ordinal, offset: f2.offset, bytes: f2.bytes.clone() },
+    ]
+    let modes: [u64; 3] = [k0, k1, k2]
+    for idx in 0u64..3u64 {
+        let mode = modes[idx]
+        let frag = frags[idx]
+        let take: u64 = if mode == 0u64 {
+            frag.bytes.len()
+        } else if mode == 1u64 {
+            0u64
+        } else {
+            1u64
+        }
+        if take > 0u64 {
+            let end = frag.offset + take
+            while out.len() < end {
+                out.push(0u8)
+            }
+            for j in 0u64..take {
+                out[frag.offset + j] = frag.bytes[j]
+            }
+        }
+    }
+    out
+}
+
+test "1,300-byte write at offset 500 splits into [12, 512, 512, 264] and holes read as zeros" {
+    let buf = Vec.new<u8>()
+    for _ in 0u64..1300u64 {
+        buf.push(0xABu8)
+    }
+    let (frags, next_ord) = split_sectors(0u64, 500u64, buf)
+    assert frags.len() == 4u64
+    assert next_ord == 4u64
+    assert frags[0].offset == 500u64 && frags[0].bytes.len() == 12u64 && frags[0].ordinal == 0u64
+    assert frags[1].offset == 512u64 && frags[1].bytes.len() == 512u64 && frags[1].ordinal == 1u64
+    assert frags[2].offset == 1024u64 && frags[2].bytes.len() == 512u64 && frags[2].ordinal == 2u64
+    assert frags[3].offset == 1536u64 && frags[3].bytes.len() == 264u64 && frags[3].ordinal == 3u64
+
+    // Empty write creates no fragment.
+    let f_empty = SimFile.new()
+    let ord_after = SimFile.write(mut f_empty, 7u64, 100u64, Vec.new<u8>())
+    assert ord_after == 7u64
+    assert f_empty.pending.len() == 0u64
+    assert SimFile.size(f_empty) == 0u64
+
+    // Losing the first extending fragment leaves a zero-filled hole before the second.
+    let f = SimFile.new()
+    let o1 = SimFile.write(mut f, 0u64, 0u64, [1u8, 2u8, 3u8, 4u8])
+    let _ = SimFile.write(mut f, o1, 8u64, [9u8, 10u8])
+    SimFile.crash_with_fates(mut f, [FragmentFate.Lose, FragmentFate.Keep])
+    assert SimFile.size(f) == 10u64
+    let got = SimFile.read(f, 0u64, 10u64)
+    assert got == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 10u8].to_vec()
+}
+
+test "all 27 fate combinations for three overlapping/extending fragments match naive reference" {
+    let base_durable = [0x10u8, 0x20u8, 0x30u8].to_vec()
+    let modes: [FragmentFate; 3] = [
+        FragmentFate.Keep,
+        FragmentFate.Lose,
+        FragmentFate.Tear { prefix_len: 1u64 },
+    ]
+    let checked: u64 = 0u64
+    for k0 in 0u64..3u64 {
+        for k1 in 0u64..3u64 {
+            for k2 in 0u64..3u64 {
+                let f = SimFile.new()
+                let _ = SimFile.write(mut f, 0u64, 0u64, base_durable)
+                SimFile.fsync(mut f, false)
+
+                let o1 = SimFile.write(mut f, 10u64, 1u64, [0xAAu8, 0xBBu8, 0xCCu8])
+                let o2 = SimFile.write(mut f, o1, 2u64, [0xDDu8, 0xEEu8])
+                let _ = SimFile.write(mut f, o2, 6u64, [0xF1u8, 0xF2u8])
+                assert f.pending.len() == 3u64
+
+                let expected = naive_apply_three(
+                    base_durable,
+                    f.pending[0],
+                    f.pending[1],
+                    f.pending[2],
+                    k0,
+                    k1,
+                    k2,
+                )
+
+                SimFile.crash_with_fates(mut f, [modes[k0], modes[k1], modes[k2]])
+                assert f.durable == expected
+                assert f.volatile == expected
+                assert f.pending.len() == 0u64
+                checked += 1u64
+            }
+        }
+    }
+    assert checked == 27u64
+}
+
+test "DISK-1, DISK-2, and DISK-3 hold across 10,000 deterministic write/fsync/crash sequences" {
+    let f = SimFile.new()
+    let ord: u64 = 0u64
+    let checks: u64 = 0u64
+
+    for step in 0u64..10_000u64 {
+        let op = below(draw(777u64, step, 0u64), 10u64)
+        if op < 6u64 {
+            // Write 1..20 bytes at offset 0..96
+            let off = below(draw(777u64, step, 1u64), 96u64)
+            let len = 1u64 + below(draw(777u64, step, 2u64), 20u64)
+            let data = Vec.new<u8>()
+            for j in 0u64..len {
+                data.push((draw(777u64, step, 3u64 + j) & 0xFFu64).to_u8())
+            }
+            ord = SimFile.write(mut f, ord, off, data)
+        } else if op < 8u64 {
+            // DISK-2: immediately after fsync, a crash loses nothing.
+            SimFile.fsync(mut f, false)
+            let synced_img = f.volatile.clone()
+            let _ = SimFile.crash_keyed(mut f, 777u64 + step, FaultFilter.All, 0u8, 500_000u32, 500_000u32)
+            assert f.durable == synced_img
+            assert f.volatile == synced_img
+            checks += 1u64
+        } else {
+            // Snapshot durable and pending before crash to verify DISK-1 and DISK-3.
+            let before_durable = f.durable.clone()
+            let pending_snap = Vec.new<Fragment>()
+            for i in 0u64..f.pending.len() {
+                pending_snap.push(Fragment {
+                    ordinal: f.pending[i].ordinal,
+                    offset: f.pending[i].offset,
+                    bytes: f.pending[i].bytes.clone(),
+                })
+            }
+
+            let _ = SimFile.crash_keyed(mut f, 777u64 + step, FaultFilter.All, 0u8, 400_000u32, 400_000u32)
+            let max_len = if before_durable.len() > f.durable.len() { before_durable.len() } else { f.durable.len() }
+
+            for idx in 0u64..max_len {
+                let after_b = byte_at(f.durable, idx)
+                let before_b = byte_at(before_durable, idx)
+                let covered = false
+                let from_pending = false
+                for p in pending_snap {
+                    if idx >= p.offset && idx < p.offset + p.bytes.len() {
+                        covered = true
+                        if after_b == p.bytes[idx - p.offset] {
+                            from_pending = true
+                        }
+                    }
+                }
+                if !covered {
+                    // DISK-1: uncovered byte is unchanged.
+                    assert after_b == before_b
+                } else {
+                    // DISK-3: covered byte holds durable value or a value some pending fragment wrote there.
+                    assert after_b == before_b || from_pending
+                }
+            }
+            checks += 1u64
+        }
+    }
+    assert checks > 3_000u64
+}
+
+test "rollback clamps depth to history length, updates volatile, clears history, and leaves files 1..3 untouched" {
+    let f0 = SimFile.new()
+    let f1 = SimFile.new()
+    let _ = SimFile.write(mut f1, 0u64, 0u64, [0x99u8])
+    SimFile.fsync(mut f1, false)
+
+    // Only 2 fsyncs -> history has [[], [1]] (len 2), durable is [2].
+    let _ = SimFile.write(mut f0, 0u64, 0u64, [1u8])
+    SimFile.fsync(mut f0, true)
+    let _ = SimFile.write(mut f0, 1u64, 0u64, [2u8])
+    SimFile.fsync(mut f0, true)
+    assert f0.history.len() == 2u64
+    assert f0.durable == [2u8].to_vec()
+
+    // Find a seed where depth > 2 so clamping to history.len() == 2 is exercised.
+    let rb_seed: u64 = 0u64
+    for s in 1u64..100u64 {
+        let rb_id = id_rollback(0u8, 1u64)
+        let depth = 1u64 + below(draw(s, rb_id, 1u64), 4u64)
+        if depth >= 3u64 {
+            rb_seed = s
+            break
+        }
+    }
+    assert rb_seed > 0u64
+
+    let ev = SimFile.rollback(mut f0, rb_seed, FaultFilter.All, 0u8, 1u64, 1_000_000u32)
+    assert ev is .Some(_)
+    // Clamped depth 2 from end of [[], [1]] restores [].
+    assert f0.durable.len() == 0u64
+    assert f0.volatile == f0.durable
+    assert f0.history.len() == 0u64
+
+    // History cap at 4 entries after 5 fsyncs.
+    let f_cap = SimFile.new()
+    for i in 1u8..6u8 {
+        let _ = SimFile.write(mut f_cap, i.to_u64(), 0u64, [i])
+        SimFile.fsync(mut f_cap, true)
+    }
+    assert f_cap.history.len() == 4u64
+    assert f_cap.history[0] == [1u8].to_vec()
+    assert f_cap.history[3] == [4u8].to_vec()
+    assert f_cap.durable == [5u8].to_vec()
+
+    // File 1 has no history and is never rolled back.
+    let ev1 = SimFile.rollback(mut f1, rb_seed, FaultFilter.All, 0u8, 1u64, 1_000_000u32)
+    assert ev1 is .None
+    assert f1.durable == [0x99u8].to_vec()
+}
