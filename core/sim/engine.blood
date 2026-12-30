@@ -442,6 +442,39 @@ priv fn World.check_crash_point(mut w: World, node: u8) -> Option<Crash> {
     }
 }
 
+/// Node-local elapsed time with integer drift `d` ppm (RFC-0003#clocks).
+pub fn local_time(t: u64, d: i64) -> u64 {
+    if d >= 0i64 {
+        t + (t * d.to_u64()) / 1_000_000u64
+    } else {
+        t - (t * (0i64 - d).to_u64()) / 1_000_000u64
+    }
+}
+
+/// Node-local monotonic clock since boot (RFC-0003#clocks).
+pub fn node_mono_us(now: u64, boot_time: u64, d: i64) -> u64 {
+    local_time(now - boot_time, d)
+}
+
+/// Node-local wall clock in Unix microseconds (RFC-0003#clocks).
+pub fn node_wall_us(now: u64, d: i64, wall_offset: i64) -> u64 {
+    let v: i64 = 1_700_000_000_000_000i64 + local_time(now, d).to_i64() + wall_offset
+    if v <= 0i64 { 0u64 } else { v.to_u64() }
+}
+
+/// Convert a node-local timer delay into global real-time delay: `max(1, ceil(delay * 1e6 / (1e6 + d)))`.
+pub fn timer_real_delay(delay: u64, d: i64) -> u64 {
+    assert delay <= MAX_VIRTUAL_US
+    let denom_i: i64 = 1_000_000i64 + d
+    if denom_i <= 0i64 {
+        return 1u64
+    }
+    let denom = denom_i.to_u64()
+    let num = delay * 1_000_000u64
+    let q = (num + denom - 1u64) / denom
+    if q < 1u64 { 1u64 } else { q }
+}
+
 priv fn is_link_blocked(blocked: u64, src: u8, dst: u8) -> bool {
     let bit = src.to_u64() * 8u64 + dst.to_u64()
     ((blocked >> bit) & 1u64) != 0u64
@@ -484,8 +517,10 @@ pub service SimCore {
     fn epoch_us() -> u32
     fn client_interval_us() -> u32
     fn begin_epoch(e: u64) -> Vec<LogRecord>
-    fn schedule_epoch_crashes(e: u64)
+    fn schedule_epoch_node_faults(e: u64)
     fn handle_arm_crash(node: u8, fault: u64, countdown: u32) -> ArmCrashOutcome
+    fn apply_jump(node: u8, fault: u64, amount: i64) -> LogRecord
+    fn check_timer_active(node: u8, timer: u8, gen: u32) -> bool
     fn is_node_dead(node: u8) -> bool
     fn armed_fault_id(node: u8) -> u64
     fn begin_crash(node: u8, fault_id: u64, at_op: bool) -> Vec<LogRecord>
@@ -613,7 +648,7 @@ pub layer SimCoreLayer(): SimCore {
         }
     }
 
-    fn schedule_epoch_crashes(e: u64) {
+    fn schedule_epoch_node_faults(e: u64) {
         std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
             if e == 0u64 {
                 return
@@ -626,7 +661,31 @@ pub layer SimCoreLayer(): SimCore {
                     let cd = below(draw(w.seed, crash_id, 2u64), 8u64).to_u32()
                     World.push_event(mut w, w.now + off, SimEvent.ArmCrash { node, fault: crash_id, countdown: cd })
                 }
+                let jump_id = id_clock_jump(node, e)
+                if fault_fires(w.seed, w.filter, jump_id, w.cfg.clock_jump_ppm) {
+                    let off = below(draw(w.seed, jump_id, 1u64), w.cfg.epoch_us.to_u64())
+                    let j_max = w.cfg.clock_jump_max_us.to_u64()
+                    let raw = below(draw(w.seed, jump_id, 2u64), 2u64 * j_max + 1u64)
+                    let amt: i64 = raw.to_i64() - j_max.to_i64()
+                    World.push_event(mut w, w.now + off, SimEvent.Jump { node, fault: jump_id, amount: amt })
+                }
             }
+        }
+    }
+
+    fn apply_jump(node: u8, fault: u64, amount: i64) -> LogRecord {
+        std.sync.Shared.with_mutex<World, LogRecord>(st) { mut w =>
+            let idx = node.to_u64()
+            w.nodes[idx].wall_offset += amount
+            w.faults.push(FiredFault { id: fault, epoch: w.current_epoch })
+            rec_fault(w.now, node, NO_NODE, DrawKind.code(DrawKind.ClockJump), fault, i64_to_u64_bits(amount))
+        }
+    }
+
+    fn check_timer_active(node: u8, timer: u8, gen: u32) -> bool {
+        std.sync.Shared.with_mutex<World, bool>(st) { mut w =>
+            let idx = node.to_u64()
+            w.nodes[idx].up && w.nodes[idx].timer_gen[timer.to_u64()] == gen
         }
     }
 
@@ -932,23 +991,36 @@ pub layer SimCoreLayer(): SimCore {
     fn clock_mono_us() -> u64 {
         std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
             let idx = w.current.to_u64()
-            w.now - w.nodes[idx].boot_time
+            node_mono_us(w.now, w.nodes[idx].boot_time, w.nodes[idx].drift_ppm)
         }
     }
 
     fn clock_wall_us() -> u64 {
         std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
-            1_700_000_000_000_000u64 + w.now
+            let idx = w.current.to_u64()
+            node_wall_us(w.now, w.nodes[idx].drift_ppm, w.nodes[idx].wall_offset)
         }
     }
 
     fn clock_set_timer(timer: TimerId, delay_us: u64) {
-        let _ = timer
-        let _ = delay_us
+        assert delay_us <= MAX_VIRTUAL_US
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            let cur = w.current
+            let idx = cur.to_u64()
+            let t_idx = timer.to_u64()
+            let gen = w.nodes[idx].timer_gen[t_idx] + 1u32
+            w.nodes[idx].timer_gen[t_idx] = gen
+            let real = timer_real_delay(delay_us, w.nodes[idx].drift_ppm)
+            World.push_event(mut w, w.now + real, SimEvent.Timer { node: cur, timer: t_idx.to_u8(), gen })
+        }
     }
 
     fn clock_cancel_timer(timer: TimerId) {
-        let _ = timer
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            let idx = w.current.to_u64()
+            let t_idx = timer.to_u64()
+            w.nodes[idx].timer_gen[t_idx] += 1u32
+        }
     }
 
     fn rng_next_u64() -> u64 {
@@ -1058,7 +1130,7 @@ priv fn dispatch_event(ev: SimEvent) needs { Protocol, Monitor, SimCore } {
             for r in recs {
                 append_and_observe(r)
             }
-            SimCore.schedule_epoch_crashes(e)
+            SimCore.schedule_epoch_node_faults(e)
             let next_t = SimCore.now() + SimCore.epoch_us().to_u64()
             SimCore.push_event(next_t, SimEvent.Epoch { e: e + 1u64 })
         },
@@ -1099,8 +1171,7 @@ priv fn dispatch_event(ev: SimEvent) needs { Protocol, Monitor, SimCore } {
             }
         },
         .Timer { node, timer, gen } => {
-            let _ = gen
-            if SimCore.is_node_up(node) {
+            if SimCore.check_timer_active(node, timer, gen) {
                 append_and_observe(rec_timer(SimCore.now(), node, timer))
                 SimCore.set_current(node)
                 finish_handler_call(node, try Protocol.on_timer(NodeId(node), TimerId(timer)))
@@ -1112,9 +1183,8 @@ priv fn dispatch_event(ev: SimEvent) needs { Protocol, Monitor, SimCore } {
             }
         },
         .Jump { node, fault, amount } => {
-            let _ = node
-            let _ = fault
-            let _ = amount
+            let rec = SimCore.apply_jump(node, fault, amount)
+            append_and_observe(rec)
         },
     }
 }
