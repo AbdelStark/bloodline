@@ -266,7 +266,7 @@ private def electionDelay (rand : Nat → Nat) : UInt64 :=
   tMin + (rand tMin.toNat).toUInt64
 
 /-- Apply committed entries up to `s.commit` onto `kv` and emit `RequestAcked` for leader-proposed writes. -/
-private def applyCommitted (s : NodeState) (isLeader : Bool) : NodeState × List Observation :=
+def applyCommitted (s : NodeState) (isLeader : Bool) : NodeState × List Observation :=
   let rec go (st : NodeState) (obs : List Observation) (fuel : Nat) : NodeState × List Observation :=
     match fuel with
     | 0 => (st, obs.reverse)
@@ -363,14 +363,14 @@ def StepOut.toOps (out : StepOut) : List Op :=
   let sendOps := out.sends.map (fun (dst, m) => Op.send dst (encodeMessage m))
   obsOps ++ walOp ++ sendOps ++ out.timers
 
-private def hasElectionTimer (timers : List Op) : Bool :=
+def hasElectionTimer (timers : List Op) : Bool :=
   timers.any (fun op => match op with | .setTimer tid _ => tid == timerElection | _ => false)
 
-private def armElectionOnce (timers : List Op) (rand : Nat → Nat) : List Op :=
+def armElectionOnce (timers : List Op) (rand : Nat → Nat) : List Op :=
   if hasElectionTimer timers then timers else timers ++ [Op.setTimer timerElection (electionDelay rand)]
 
 /-- Step down to follower on discovering a higher term (Rule 4 & Rule 13). -/
-private def stepDown (s : NodeState) (newTerm : UInt32) (rand : Nat → Nat) :
+def stepDown (s : NodeState) (newTerm : UInt32) (rand : Nat → Nat) :
     NodeState × List WalRecord × List Observation × List Op :=
   let wasLeader := s.role == .leader
   let s' : NodeState := {
@@ -392,7 +392,7 @@ private def stepDown (s : NodeState) (newTerm : UInt32) (rand : Nat → Nat) :
   (s', walRecs, obs, timers)
 
 /-- Merge incoming `AppendEntries` entries starting at `prevIndex + 1` (Rule 6). -/
-private def mergeEntries (log : List LogEntry) (prevIndex : UInt64) (incoming : List LogEntry) :
+def mergeEntries (log : List LogEntry) (prevIndex : UInt64) (incoming : List LogEntry) :
     List LogEntry × List WalRecord × List Observation × Bool :=
   let rec go (curLog : List LogEntry) (idx : UInt64) (rem : List LogEntry)
       (walRev : List WalRecord) (obsRev : List Observation) (didAppend : Bool) :
@@ -446,7 +446,7 @@ def handleOut (cfg : Params) (s : NodeState) (now : UInt64) (rand : Nat → Nat)
   -- Rule 3 & Rule 11/13: Timers
   | .timer tid =>
       if tid == timerElection then
-        if s.role == .leader then
+        if s.role == .leader || s.term == 0xFFFFFFFF then
           { state := s }
         else
           let newTerm := s.term + 1

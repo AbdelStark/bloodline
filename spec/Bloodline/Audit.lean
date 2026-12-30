@@ -18,5 +18,10 @@ theorem package_builds : True := trivial
 #print axioms Bloodline.Proofs.Vein.both_rolled_back_reuses
 #print axioms Bloodline.Proofs.Vein.vein_issued_strictly_increasing
 #print axioms Bloodline.Proofs.Vein.vein_no_reuse
+#print axioms Bloodline.Proofs.Raft.handle_shape
+#print axioms Bloodline.Proofs.Raft.handleOut_hardState_and_term
+#print axioms Bloodline.Proofs.Raft.reachable_stateMatchesStable
+#print axioms Bloodline.Proofs.Raft.reachable_stable_term_mono
+#print axioms Bloodline.Proofs.Raft.majority_intersection
 
 end Bloodline.Audit
