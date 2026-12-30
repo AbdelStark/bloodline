@@ -252,9 +252,13 @@ test('real ci.yml deploy job gates on all 8 required jobs, scopes write permissi
   assert.match(deployBlock, /pages:\s*write/);
   assert.match(deployBlock, /id-token:\s*write/);
 
-  // deploy must only run on main push (or workflow_dispatch), never on pull_request.
+  // deploy must only run on refs/heads/main (push or workflow_dispatch), never on pull_request or feature branches.
   const ifLine = deployBlock.match(/^\s+if:\s*(.+)$/m)?.[1] ?? '';
-  assert.ok(ifLine.includes("github.event_name == 'push' && github.ref == 'refs/heads/main'"), `unexpected deploy if: ${ifLine}`);
+  assert.equal(
+    ifLine,
+    "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'",
+    `unexpected deploy if: ${ifLine}`,
+  );
   assert.equal(ifLine.includes('pull_request'), false, 'deploy must never run on pull_request');
 
   // deploy.needs must contain all 8 required gate jobs.
