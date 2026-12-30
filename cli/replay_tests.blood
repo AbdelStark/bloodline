@@ -1,0 +1,359 @@
+namespace bloodline_cli
+
+priv fn replay_test_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn count_lines(s: str) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+test "parse_replay_args handles seed, log, print ranges, json, and errors" {
+    let ok_args: [str; 7] = [
+        "--protocol", "echo",
+        "--seed", "3",
+        "--log", "/tmp/a.log",
+        "--print=0:5",
+    ]
+    let opts = match try parse_replay_args(ok_args) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            ReplayOptions {
+                cfg: bloodline.Config.profile(.Echo, .Default),
+                seed: 0u64,
+                log_path: Option.None<str>,
+                print_range: Option.None<PrintRange>,
+                json: false,
+            }
+        },
+    }
+    assert opts.seed == 3u64
+    assert opts.cfg.protocol == 3u8
+    assert opts.log_path == Option.Some("/tmp/a.log")
+    assert opts.print_range == Option.Some(PrintRange { from: 0u64, count: Option.Some(5u64) })
+    assert !opts.json
+
+    // --print without a range prints all records.
+    let print_all: [str; 5] = ["--protocol", "echo", "--print", "--seed", "7"]
+    let opts_all = match try parse_replay_args(print_all) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            opts
+        },
+    }
+    assert opts_all.print_range == Option.Some(PrintRange { from: 0u64, count: Option.None<u64> })
+
+    let errors: u64 = 0u64
+
+    // Missing --seed -> exit 2.
+    let no_seed: [str; 2] = ["--protocol", "echo"]
+    match try parse_replay_args(no_seed) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errors += 1u64
+        },
+    }
+
+    // Invalid --print range -> exit 2.
+    let bad_print: [str; 4] = ["--seed", "3", "--print", "abc"]
+    match try parse_replay_args(bad_print) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errors += 1u64
+        },
+    }
+
+    // --print combined with --json -> exit 2.
+    let print_and_json: [str; 4] = ["--seed", "3", "--print", "--json"]
+    match try parse_replay_args(print_and_json) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errors += 1u64
+        },
+    }
+
+    // --plan not yet implemented -> exit 2.
+    let plan_arg: [str; 2] = ["--plan", "p.json"]
+    match try parse_replay_args(plan_arg) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errors += 1u64
+        },
+    }
+
+    assert errors == 4u64
+}
+
+test "replay writes exact binary log matching in-memory log and Lean golden hash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp_root = std.sys.temp_dir()
+        let base_dir = "${tmp_root}/bloodline_replay_test"
+        match try std.sys.Fs.make_dir_all(base_dir) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let log_file = "${base_dir}/echo_seed3.log"
+
+        let cfg = bloodline.Config.profile(.Echo, .Default)
+        cfg.max_events = 5_000u32
+        let opts = ReplayOptions {
+            cfg: cfg.clone(),
+            seed: 3u64,
+            log_path: Option.Some(log_file.clone()),
+            print_range: Option.None<PrintRange>,
+            json: false,
+        }
+
+        let r1 = match try bloodline_examples.run_protocol(cfg, 3u64, bloodline.FaultFilter.All, true) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let r2 = match try bloodline_examples.run_protocol(cfg, 3u64, bloodline.FaultFilter.All, false) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+
+        // Matches Lean golden.tsv hash for default echo 3 nodes seed 3 (max_events=5000).
+        assert bloodline.hex64(r1.trace_hash) == "a11f30d4e05bfedc"
+
+        let expected_bytes = r1.log.clone()
+        let (out, code) = match try finalize_replay(opts, r1, r2, 12u64) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                ("", 99u8)
+            },
+        }
+        assert code == EXIT_OK
+        assert replay_test_contains(out, "a11f30d4e05bfedc")
+
+        let disk_bytes = match try std.sys.Fs.read(log_file) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        assert disk_bytes == expected_bytes
+
+        let _ = try std.sys.Fs.remove(log_file)
+    }
+}
+
+test "replay --print FROM:COUNT bounds and --json formatting" {
+    provide { std.sys.SystemFs } {
+        let cfg = bloodline.Config.profile(.Echo, .Calm)
+        cfg.max_events = 200u32
+        let r1 = match try bloodline_examples.run_protocol(cfg, 1u64, bloodline.FaultFilter.All, true) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let r2 = match try bloodline_examples.run_protocol(cfg, 1u64, bloodline.FaultFilter.All, false) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+
+        // Print 0:5 -> exactly 5 lines.
+        let opts_5 = ReplayOptions {
+            cfg: cfg.clone(),
+            seed: 1u64,
+            log_path: Option.None<str>,
+            print_range: Option.Some(PrintRange { from: 0u64, count: Option.Some(5u64) }),
+            json: false,
+        }
+        let (out5, code5) = match try finalize_replay(opts_5, r1, r2, 5u64) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                ("", 99u8)
+            },
+        }
+        assert code5 == EXIT_OK
+        assert count_lines(out5) == 5u64
+
+        // Out-of-bounds FROM prints 0 lines cleanly without panicking.
+        let r3 = match try bloodline_examples.run_protocol(cfg, 1u64, bloodline.FaultFilter.All, true) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let r4 = match try bloodline_examples.run_protocol(cfg, 1u64, bloodline.FaultFilter.All, false) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let opts_oob = ReplayOptions {
+            cfg: cfg.clone(),
+            seed: 1u64,
+            log_path: Option.None<str>,
+            print_range: Option.Some(PrintRange { from: 999_999u64, count: Option.Some(5u64) }),
+            json: false,
+        }
+        let (out_oob, code_oob) = match try finalize_replay(opts_oob, r3, r4, 5u64) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                ("", 99u8)
+            },
+        }
+        assert code_oob == EXIT_OK
+        assert out_oob == ""
+    }
+}
+
+test "replay exits 10 on violation and 11 on nondeterminism" {
+    provide { std.sys.SystemFs } {
+        let cfg = bloodline.Config.profile(.Echo, .Calm)
+        cfg.max_events = 20u32
+
+        // Build a valid minimal event log containing a Violation record at index 1 (triggering event 0).
+        let hdr = bloodline.LogHeader { version: 1u16, flags: 0u16, seed: 42u64, config: cfg.clone() }
+        let w = bloodline.EventLogWriter.new(hdr, true)
+        bloodline.EventLogWriter.push(mut w, bloodline.rec_boot(1_000u64, 0u8, 1u32))
+        bloodline.EventLogWriter.push(mut w, bloodline.rec_violation(1_204_113u64, 2u8, 1u8, 4u32, 0u64, 0u64))
+        bloodline.EventLogWriter.push(mut w, bloodline.rec_end(1_204_113u64, bloodline.EndReason.Violation, 1u64, 2u64))
+        let hash = bloodline.EventLogWriter.trace_hash(w)
+        let log_bytes = bloodline.EventLogWriter.into_bytes(move w)
+
+        let viol = bloodline.Violation {
+            kind: bloodline.ViolationKind.TwoLeaders,
+            node: 2u8,
+            aux: 4u32,
+            a: 0u64,
+            b: 0u64,
+        }
+
+        let res_v1 = bloodline.RunResult {
+            violation: Option.Some(viol),
+            end: bloodline.EndReason.Violation,
+            steps: 1u64,
+            records: 3u64,
+            virtual_us: 1_204_113u64,
+            faults: Vec.new<bloodline.FiredFault>(),
+            trace_hash: hash,
+            log: log_bytes.clone(),
+        }
+        let res_v2 = bloodline.RunResult {
+            violation: Option.Some(viol),
+            end: bloodline.EndReason.Violation,
+            steps: 1u64,
+            records: 3u64,
+            virtual_us: 1_204_113u64,
+            faults: Vec.new<bloodline.FiredFault>(),
+            trace_hash: hash,
+            log: Vec.new<u8>(),
+        }
+
+        let opts_json = ReplayOptions {
+            cfg: cfg.clone(),
+            seed: 42u64,
+            log_path: Option.None<str>,
+            print_range: Option.None<PrintRange>,
+            json: true,
+        }
+        let (json_out, code_v) = match try finalize_replay(opts_json, res_v1, res_v2, 7u64) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                assert false
+                ("", 99u8)
+            },
+        }
+        assert code_v == EXIT_VIOLATION
+        assert replay_test_contains(json_out, "\"schema\":\"bloodline.run/1\"")
+        assert replay_test_contains(json_out, "\"name\":\"TwoLeaders\"")
+        assert replay_test_contains(json_out, "\"event_index\":0")
+        assert replay_test_contains(json_out, "\"time_us\":\"1204113\"")
+
+        // Mismatched trace hashes between run 1 and run 2 -> CliError.Nondeterminism -> exit 11.
+        let res_a = bloodline.RunResult {
+            violation: Option.None<bloodline.Violation>,
+            end: bloodline.EndReason.Budget,
+            steps: 1u64,
+            records: 3u64,
+            virtual_us: 1_000u64,
+            faults: Vec.new<bloodline.FiredFault>(),
+            trace_hash: 0x1111u64,
+            log: log_bytes,
+        }
+        let res_b = bloodline.RunResult {
+            violation: Option.None<bloodline.Violation>,
+            end: bloodline.EndReason.Budget,
+            steps: 1u64,
+            records: 3u64,
+            virtual_us: 1_000u64,
+            faults: Vec.new<bloodline.FiredFault>(),
+            trace_hash: 0x2222u64,
+            log: Vec.new<u8>(),
+        }
+        let opts_nd = ReplayOptions {
+            cfg: cfg.clone(),
+            seed: 42u64,
+            log_path: Option.None<str>,
+            print_range: Option.None<PrintRange>,
+            json: false,
+        }
+        let saw_nd = false
+        match try finalize_replay(opts_nd, res_a, res_b, 1u64) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert CliError.exit_code(err) == EXIT_NONDETERMINISM
+                saw_nd = true
+            },
+        }
+        assert saw_nd
+    }
+}
