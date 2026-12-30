@@ -1,0 +1,191 @@
+namespace bloodline
+
+/// Predictable keyed draw function (RFC-0002#draw-function).
+/// Pure function of `(seed, id, lane)` using three SplitMix64 finalizer rounds modulo 2^64.
+@overflow(wrap)
+pub fn draw(seed: u64, id: u64, lane: u64) -> u64 {
+    let h0 = std.rand.splitmix_mix(seed + std.rand.SPLITMIX_GAMMA)
+    let h1 = std.rand.splitmix_mix((h0 ^ id) + std.rand.SPLITMIX_GAMMA)
+    std.rand.splitmix_mix((h1 ^ lane) + std.rand.SPLITMIX_GAMMA)
+}
+
+/// Maps a 64-bit draw into `0..n` without a loop. Requires `1 <= n < 2^32`.
+pub fn below(x: u64, n: u64) -> u64 {
+    ((x >> 32u64) * n) >> 32u64
+}
+
+/// Returns `true` with probability `ppm / 1_000_000`.
+pub fn chance(x: u64, ppm: u32) -> bool {
+    below(x, 1_000_000u64) < ppm.to_u64()
+}
+
+/// Fault and non-fault identifier kinds (RFC-0002#identifier-layout).
+@derive(Copy, Eq, Show)
+pub enum DrawKind {
+    Drop,
+    Duplicate,
+    Reorder,
+    Partition,
+    Crash,
+    ClockJump,
+    SectorLose,
+    SectorTear,
+    Rollback,
+    Drift,
+    Latency,
+    NodeRng,
+    RequestArg,
+}
+
+/// Wire numeric code for each identifier kind (RFC-0002#identifier-layout).
+pub fn DrawKind.code(kind: DrawKind) -> u8 {
+    match kind {
+        .Drop => 1u8,
+        .Duplicate => 2u8,
+        .Reorder => 3u8,
+        .Partition => 4u8,
+        .Crash => 5u8,
+        .ClockJump => 6u8,
+        .SectorLose => 7u8,
+        .SectorTear => 8u8,
+        .Rollback => 9u8,
+        .Drift => 10u8,
+        .Latency => 32u8,
+        .NodeRng => 33u8,
+        .RequestArg => 34u8,
+    }
+}
+
+/// Constructs a 64-bit decision identifier: `kind << 56 | x << 48 | y << 40 | (n & (2^40 - 1))`.
+pub fn make_id(kind: DrawKind, x: u8, y: u8, n: u64) -> u64 {
+    let k = DrawKind.code(kind).to_u64() << 56u64
+    let xb = x.to_u64() << 48u64
+    let yb = y.to_u64() << 40u64
+    let nb = n & 0xFF_FFFF_FFFFu64
+    k | xb | yb | nb
+}
+
+/// Fault identifier for dropping send `ordinal` on link `(src, dst)`.
+pub fn id_drop(src: u8, dst: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.Drop, src, dst, ordinal)
+}
+
+/// Fault identifier for duplicating send `ordinal` on link `(src, dst)`.
+pub fn id_duplicate(src: u8, dst: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.Duplicate, src, dst, ordinal)
+}
+
+/// Fault identifier for reordering send `ordinal` on link `(src, dst)`.
+pub fn id_reorder(src: u8, dst: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.Reorder, src, dst, ordinal)
+}
+
+/// Fault identifier for partitioning the cluster in `epoch`.
+pub fn id_partition(epoch: u64) -> u64 {
+    make_id(DrawKind.Partition, 0u8, 0u8, epoch)
+}
+
+/// Fault identifier for crashing `node` in `epoch`.
+pub fn id_crash(node: u8, epoch: u64) -> u64 {
+    make_id(DrawKind.Crash, node, 0u8, epoch)
+}
+
+/// Fault identifier for jumping `node`'s wall clock in `epoch`.
+pub fn id_clock_jump(node: u8, epoch: u64) -> u64 {
+    make_id(DrawKind.ClockJump, node, 0u8, epoch)
+}
+
+/// Fault identifier for losing disk fragment `ordinal` on `node`.
+pub fn id_sector_lose(node: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.SectorLose, node, 0u8, ordinal)
+}
+
+/// Fault identifier for tearing disk fragment `ordinal` on `node`.
+pub fn id_sector_tear(node: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.SectorTear, node, 0u8, ordinal)
+}
+
+/// Fault identifier for rolling back `node`'s file 0 on `incarnation` recovery.
+pub fn id_rollback(node: u8, incarnation: u64) -> u64 {
+    make_id(DrawKind.Rollback, node, 0u8, incarnation)
+}
+
+/// Fault identifier for `node`'s clock drift rate.
+pub fn id_drift(node: u8) -> u64 {
+    make_id(DrawKind.Drift, node, 0u8, 0u64)
+}
+
+/// Non-fault identifier for base message latency of send `ordinal` on link `(src, dst)`.
+pub fn id_latency(src: u8, dst: u8, ordinal: u64) -> u64 {
+    make_id(DrawKind.Latency, src, dst, ordinal)
+}
+
+/// Non-fault identifier for seeding `node`'s per-incarnation RNG stream.
+pub fn id_node_rng(node: u8, incarnation: u64) -> u64 {
+    make_id(DrawKind.NodeRng, node, 0u8, incarnation)
+}
+
+/// Non-fault identifier for client request argument `req_id`.
+pub fn id_request_arg(req_id: u64) -> u64 {
+    make_id(DrawKind.RequestArg, 0u8, 0u8, req_id)
+}
+
+/// Fault suppression filter used by the trace shrinker (RFC-0002#fault-filter).
+/// `Only` holds a sorted list of fault identifiers without duplicates.
+pub enum FaultFilter {
+    All,
+    Only { ids: Vec<u64> },
+}
+
+/// Returns `true` iff `filter` permits fault `id` to fire (binary search on `Only`).
+pub fn FaultFilter.allows(filter: FaultFilter, id: u64) -> bool {
+    match filter {
+        .All => true,
+        .Only { ids } => {
+            let lo: u64 = 0u64
+            let hi: u64 = ids.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let cur = ids[mid]
+                if cur == id {
+                    return true
+                } else if cur < id {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Returns `true` iff fault `id` with probability `ppm` fires under `seed` and `filter`.
+pub fn fault_fires(seed: u64, filter: FaultFilter, id: u64, ppm: u32) -> bool {
+    ppm > 0u32 && chance(draw(seed, id, 0u64), ppm) && FaultFilter.allows(filter, id)
+}
+
+/// Per-incarnation sequential SplitMix64 stream for protocol `Rng` calls (RFC-0002).
+@derive(Copy, Eq, Show)
+pub struct NodeRng {
+    priv state: u64,
+}
+
+/// Seeds a node's incarnation RNG stream from the keyed `NodeRng` identifier.
+pub fn NodeRng.init(seed: u64, node: u8, incarnation: u64) -> NodeRng {
+    NodeRng { state: draw(seed, id_node_rng(node, incarnation), 0u64) }
+}
+
+/// Advances the per-incarnation SplitMix64 stream by one 64-bit output.
+@overflow(wrap)
+pub fn NodeRng.next_u64(mut r: NodeRng) -> u64 {
+    let s = r.state + std.rand.SPLITMIX_GAMMA
+    r.state = s
+    std.rand.splitmix_mix(s)
+}
+
+/// Draws a value in `0..n` from the per-incarnation stream (`1 <= n < 2^32`).
+pub fn NodeRng.below(mut r: NodeRng, n: u64) -> u64 {
+    let v = NodeRng.next_u64(mut r)
+    below(v, n)
+}

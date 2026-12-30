@@ -1,0 +1,160 @@
+namespace bloodline
+
+test "RFC-0002 test vectors for draw and below" {
+    let d0 = draw(0u64, 0u64, 0u64)
+    assert d0 == 2558736989570252433u64
+    assert below(d0, 1_000_000u64) == 138709u64
+
+    let d1 = draw(1u64, 0u64, 0u64)
+    assert d1 == 12793040940332582595u64
+    assert below(d1, 1_000_000u64) == 693512u64
+
+    let id2 = id_drop(0u8, 0u8, 0u64)
+    assert id2 == 72057594037927936u64
+    let d2 = draw(42u64, id2, 0u64)
+    assert d2 == 6371920132254204598u64
+    assert below(d2, 1_000_000u64) == 345422u64
+
+    let d3 = draw(42u64, id2, 1u64)
+    assert d3 == 3146991534126517238u64
+    assert below(d3, 1_000_000u64) == 170598u64
+
+    let max_u64: u64 = 18446744073709551615u64
+    let d4 = draw(max_u64, max_u64, 7u64)
+    assert d4 == 12554134599734587948u64
+    assert below(d4, 1_000_000u64) == 680561u64
+}
+
+test "below(u64.MAX, n) < n across bounds and 10,000 deterministic draws" {
+    let max_u64: u64 = 18446744073709551615u64
+    let bounds: [u64; 7] = [1u64, 2u64, 3u64, 100u64, 1_000_000u64, 65_536u64, 4_294_967_295u64]
+    for n in bounds {
+        assert below(max_u64, n) < n
+        assert below(0u64, n) == 0u64
+    }
+
+    for i in 0u64..10_000u64 {
+        let x = draw(99u64, i, 0u64)
+        let n = (draw(99u64, i, 1u64) & 0xFFFF_FFFFu64)
+        let bound = if n == 0u64 { 1u64 } else { n }
+        assert below(x, bound) < bound
+    }
+}
+
+test "identifier layout is injective across kinds, x, y, and n" {
+    let kinds: [DrawKind; 13] = [
+        DrawKind.Drop,
+        DrawKind.Duplicate,
+        DrawKind.Reorder,
+        DrawKind.Partition,
+        DrawKind.Crash,
+        DrawKind.ClockJump,
+        DrawKind.SectorLose,
+        DrawKind.SectorTear,
+        DrawKind.Rollback,
+        DrawKind.Drift,
+        DrawKind.Latency,
+        DrawKind.NodeRng,
+        DrawKind.RequestArg,
+    ]
+    let seen = Vec.new<u64>()
+    for k in kinds {
+        for x in 0u8..3u8 {
+            for y in 0u8..2u8 {
+                let id0 = make_id(k, x, y, 0u64)
+                let id1 = make_id(k, x, y, 1u64)
+                let id2 = make_id(k, x, y, 0xFF_FFFF_FFFFu64)
+                assert id0 != id1
+                assert id1 != id2
+                assert id0 != id2
+                seen.push(id0)
+            }
+        }
+    }
+    // All 13 * 3 * 2 = 78 distinct (kind, x, y, 0) tuples must be pairwise unique.
+    assert seen.len() == 78u64
+    for i in 0u64..seen.len() {
+        for j in (i + 1u64)..seen.len() {
+            assert seen[i] != seen[j]
+        }
+    }
+
+    // Spot-check typed constructors match make_id.
+    assert id_duplicate(1u8, 2u8, 5u64) == make_id(DrawKind.Duplicate, 1u8, 2u8, 5u64)
+    assert id_reorder(1u8, 2u8, 5u64) == make_id(DrawKind.Reorder, 1u8, 2u8, 5u64)
+    assert id_partition(9u64) == make_id(DrawKind.Partition, 0u8, 0u8, 9u64)
+    assert id_crash(3u8, 9u64) == make_id(DrawKind.Crash, 3u8, 0u8, 9u64)
+    assert id_clock_jump(3u8, 9u64) == make_id(DrawKind.ClockJump, 3u8, 0u8, 9u64)
+    assert id_sector_lose(2u8, 7u64) == make_id(DrawKind.SectorLose, 2u8, 0u8, 7u64)
+    assert id_sector_tear(2u8, 7u64) == make_id(DrawKind.SectorTear, 2u8, 0u8, 7u64)
+    assert id_rollback(1u8, 4u64) == make_id(DrawKind.Rollback, 1u8, 0u8, 4u64)
+    assert id_drift(5u8) == make_id(DrawKind.Drift, 5u8, 0u8, 0u64)
+    assert id_latency(0u8, 1u8, 3u64) == make_id(DrawKind.Latency, 0u8, 1u8, 3u64)
+    assert id_node_rng(0u8, 1u64) == make_id(DrawKind.NodeRng, 0u8, 0u8, 1u64)
+    assert id_request_arg(12u64) == make_id(DrawKind.RequestArg, 0u8, 0u8, 12u64)
+}
+
+test "FaultFilter binary search and fault_fires" {
+    let all = FaultFilter.All
+    assert FaultFilter.allows(all, 0u64)
+    assert FaultFilter.allows(all, 12345u64)
+
+    let empty = FaultFilter.Only { ids: Vec.new<u64>() }
+    assert !FaultFilter.allows(empty, 0u64)
+
+    let only = FaultFilter.Only { ids: [10u64, 20u64, 30u64, 40u64, 50u64].to_vec() }
+    assert !FaultFilter.allows(only, 9u64)
+    assert FaultFilter.allows(only, 10u64)
+    assert !FaultFilter.allows(only, 15u64)
+    assert FaultFilter.allows(only, 30u64)
+    assert FaultFilter.allows(only, 50u64)
+    assert !FaultFilter.allows(only, 51u64)
+
+    // ppm == 0 never fires; ppm == 1_000_000 always fires when allowed.
+    let fid = id_drop(0u8, 1u8, 7u64)
+    assert !fault_fires(42u64, FaultFilter.All, fid, 0u32)
+    assert fault_fires(42u64, FaultFilter.All, fid, 1_000_000u32)
+    let suppress = FaultFilter.Only { ids: Vec.new<u64>() }
+    assert !fault_fires(42u64, suppress, fid, 1_000_000u32)
+}
+
+test "NodeRng stream is deterministic per (seed, node, incarnation)" {
+    let r1 = NodeRng.init(42u64, 0u8, 1u64)
+    let r2 = NodeRng.init(42u64, 0u8, 1u64)
+    let r_other = NodeRng.init(42u64, 0u8, 2u64)
+
+    let a1 = NodeRng.next_u64(mut r1)
+    let a2 = NodeRng.next_u64(mut r2)
+    let a_other = NodeRng.next_u64(mut r_other)
+    assert a1 == a2
+    assert a1 != a_other
+
+    let b1 = NodeRng.below(mut r1, 10_000u64)
+    let b2 = NodeRng.below(mut r2, 10_000u64)
+    assert b1 == b2
+    assert b1 < 10_000u64
+}
+
+test "statistical hit counts lie within 5 standard deviations over 1,000,000 fixed draws" {
+    // Using exact integer variance: for N = 1_000_000 trials at rate p = ppm / 1_000_000,
+    // E[hits] = ppm, Var(hits) = ppm * (1_000_000 - ppm) / 1_000_000.
+    // Within 5 sigma <=> (hits - ppm)^2 * 1_000_000 <= 25 * ppm * (1_000_000 - ppm).
+    let hits_1k: u64 = 0u64
+    let hits_50k: u64 = 0u64
+    let hits_500k: u64 = 0u64
+    for n in 0u64..1_000_000u64 {
+        let x = draw(42u64, id_drop(0u8, 1u8, n), 0u64)
+        if chance(x, 1_000u32) { hits_1k += 1u64 }
+        if chance(x, 50_000u32) { hits_50k += 1u64 }
+        if chance(x, 500_000u32) { hits_500k += 1u64 }
+    }
+
+    let d1 = if hits_1k >= 1_000u64 { hits_1k - 1_000u64 } else { 1_000u64 - hits_1k }
+    assert d1 * d1 <= 25u64 * 999u64
+
+    let d2 = if hits_50k >= 50_000u64 { hits_50k - 50_000u64 } else { 50_000u64 - hits_50k }
+    assert d2 * d2 <= 25u64 * 47_500u64
+
+    let d3 = if hits_500k >= 500_000u64 { hits_500k - 500_000u64 } else { 500_000u64 - hits_500k }
+    assert d3 * d3 <= 25u64 * 250_000u64
+}
