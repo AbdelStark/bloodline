@@ -1,0 +1,173 @@
+namespace bloodline
+
+priv layer SilentProtocol(): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } { let _ = node }
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = timer
+    }
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+    }
+    fn on_crash(node: NodeId) { let _ = node }
+}
+
+priv layer NoopMonitor(): Monitor {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        let _ = r
+        Option.None<Violation>
+    }
+}
+
+priv layer StopOnSecondRecordMonitor(): Monitor {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        if r.kind == RecordKind.Boot {
+            Option.Some(Violation {
+                kind: ViolationKind.TwoLeaders,
+                node: r.node,
+                aux: 1u32,
+                a: 0u64,
+                b: 0u64,
+            })
+        } else {
+            Option.None<Violation>
+        }
+    }
+}
+
+test "EventQueue orders by (time, seq) with strict seq tie-breaking" {
+    let q = EventQueue.new()
+    assert EventQueue.is_empty(q)
+
+    EventQueue.push(mut q, QueueEntry { time: 100u64, seq: 3u64, event: SimEvent.Boot { node: 3u8 } })
+    EventQueue.push(mut q, QueueEntry { time: 50u64, seq: 2u64, event: SimEvent.Boot { node: 2u8 } })
+    EventQueue.push(mut q, QueueEntry { time: 100u64, seq: 1u64, event: SimEvent.Boot { node: 1u8 } })
+    EventQueue.push(mut q, QueueEntry { time: 50u64, seq: 0u64, event: SimEvent.Boot { node: 0u8 } })
+    EventQueue.push(mut q, QueueEntry { time: 100u64, seq: 2u64, event: SimEvent.Boot { node: 4u8 } })
+    assert EventQueue.len(q) == 5u64
+
+    let order = Vec.new<u64>()
+    while !EventQueue.is_empty(q) {
+        if EventQueue.pop(mut q) is .Some(e) {
+            order.push(e.time * 10u64 + e.seq)
+        }
+    }
+    assert order == [500u64, 502u64, 1001u64, 1002u64, 1003u64].to_vec()
+}
+
+test "run ends by Budget and produces exact 2-event calm log with 4 DiskImages and End" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 2u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, SilentProtocol(), NoopMonitor() } {
+        run(cfg, 0u64, FaultFilter.All, true)
+    }
+
+    assert res.end == EndReason.Budget
+    assert res.violation is .None
+    assert res.steps == 2u64
+    // Epoch(0) + Boot(0) + 4 DiskImages + End = 7 records
+    assert res.records == 7u64
+    assert res.virtual_us == 0u64
+    assert res.log.len() == 96u64 + 7u64 * 32u64
+
+    match try decode_log(res.log) {
+        .Ok(decoded) => {
+            assert decoded.records.len() == 7u64
+            assert decoded.records[0].kind == RecordKind.Epoch
+            assert decoded.records[1].kind == RecordKind.Boot
+            assert decoded.records[2].kind == RecordKind.DiskImage
+            assert decoded.records[5].kind == RecordKind.DiskImage
+            assert decoded.records[6].kind == RecordKind.End
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "run ends by 2^40 virtual time limit before advancing steps or now" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 50_000u32
+    cfg.epoch_us = 60_000_000u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, SilentProtocol(), NoopMonitor() } {
+        run(cfg, 1u64, FaultFilter.All, false)
+    }
+
+    assert res.end == EndReason.Budget
+    assert res.virtual_us < MAX_VIRTUAL_US
+    // 1_099_511_627_776 / 60_000_000 = 18_325 epochs -> 18_326 Epoch events + 1 Boot = 18_327 steps
+    assert res.steps == 18_327u64
+    assert res.log.len() == 0u64
+}
+
+test "SimCore ends by Quiescent when event queue is empty" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 10u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, SilentProtocol(), NoopMonitor() } {
+        let _ = SimCore.reset(cfg, 0u64, FaultFilter.All, false)
+        // Drain all initially queued events (Epoch 0 and Boot 0).
+        let p1 = SimCore.pop_next()
+        let p2 = SimCore.pop_next()
+        let p3 = SimCore.pop_next()
+        assert p1 is .Next { .. }
+        assert p2 is .Next { .. }
+        assert p3 is .Empty
+        SimCore.finish(EndReason.Quiescent)
+    }
+    assert res.end == EndReason.Quiescent
+}
+
+test "two runs inside one provide block are independent and produce identical logs" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 25u32
+    cfg.client_interval_us = 20_000u32
+
+    let (r1, r2) = provide { Sim, SilentProtocol(), NoopMonitor() } {
+        let a = run(cfg, 42u64, FaultFilter.All, true)
+        let b = run(cfg, 42u64, FaultFilter.All, true)
+        (a, b)
+    }
+
+    assert r1.end == r2.end
+    assert r1.steps == r2.steps
+    assert r1.records == r2.records
+    assert r1.virtual_us == r2.virtual_us
+    assert r1.trace_hash == r2.trace_hash
+    assert r1.log == r2.log
+}
+
+test "run halts with EndReason.Violation when Monitor reports a violation" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 20u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, SilentProtocol(), StopOnSecondRecordMonitor() } {
+        run(cfg, 7u64, FaultFilter.All, true)
+    }
+
+    assert res.end == EndReason.Violation
+    assert res.violation == Option.Some(Violation {
+        kind: ViolationKind.TwoLeaders,
+        node: 0u8,
+        aux: 1u32,
+        a: 0u64,
+        b: 0u64,
+    })
+    assert res.steps == 2u64
+}

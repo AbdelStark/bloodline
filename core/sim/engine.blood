@@ -1,0 +1,868 @@
+namespace bloodline
+
+/// Upper bound on simulated virtual time (`2^40` microseconds, ~12.7 days, RFC-0003).
+pub const MAX_VIRTUAL_US: u64 = 1_099_511_627_776u64
+
+/// Built-in online safety violation kinds (RFC-0007#built-in-checks).
+@derive(Copy, Eq, Show)
+pub enum ViolationKind {
+    TwoLeaders,
+    LogMismatch,
+    CommitDivergence,
+    CommittedEntryLost,
+    StaleRead,
+    OrderViolation,
+    IndexReused,
+    MalformedObservation,
+}
+
+/// Wire numeric code for `ViolationKind`.
+pub fn ViolationKind.code(k: ViolationKind) -> u8 {
+    match k {
+        .TwoLeaders => 1u8,
+        .LogMismatch => 2u8,
+        .CommitDivergence => 3u8,
+        .CommittedEntryLost => 4u8,
+        .StaleRead => 5u8,
+        .OrderViolation => 6u8,
+        .IndexReused => 7u8,
+        .MalformedObservation => 15u8,
+    }
+}
+
+/// Safety violation returned by `Monitor.observe` (RFC-0007#interface).
+@derive(Copy, Eq, Show)
+pub struct Violation {
+    kind: ViolationKind,
+    node: u8,
+    aux: u32,
+    a: u64,
+    b: u64,
+}
+
+/// Online safety monitor service evaluated on every appended event-log record (RFC-0007).
+pub service Monitor {
+    /// Called once per appended record, in order.
+    fn observe(r: LogRecord) -> Option<Violation>
+}
+
+/// Fault that fired during a simulation run, together with the epoch in which it was recorded (RFC-0003).
+@derive(Copy, Eq, Show)
+pub struct FiredFault {
+    id: u64,
+    epoch: u64,
+}
+
+/// Summary and optional encoded event log produced by `run` (RFC-0003#entry-point).
+@derive(Eq, Show)
+pub struct RunResult {
+    violation: Option<Violation>,
+    end: EndReason,
+    steps: u64,
+    records: u64,
+    virtual_us: u64,
+    faults: Vec<FiredFault>,
+    trace_hash: u64,
+    log: Vec<u8>,
+}
+
+/// Scheduler event variants (RFC-0003#state).
+@derive(Eq, Show)
+pub enum SimEvent {
+    Epoch { e: u64 },
+    Boot { node: u8 },
+    Request { id: u32 },
+    Deliver { to: u8, from: u8, msg: u64, payload: Vec<u8> },
+    Timer { node: u8, timer: u8, gen: u32 },
+    ArmCrash { node: u8, fault: u64, countdown: u32 },
+    Jump { node: u8, fault: u64, amount: i64 },
+}
+
+/// Priority-queue entry ordered by unique `(time, seq)` (RFC-0003).
+@derive(Eq, Show)
+pub struct QueueEntry {
+    time: u64,
+    seq: u64,
+    event: SimEvent,
+}
+
+priv fn entry_lt(a: QueueEntry, b: QueueEntry) -> bool {
+    a.time < b.time || (a.time == b.time && a.seq < b.seq)
+}
+
+/// Deterministic binary min-heap ordered by `(time, seq)`.
+pub struct EventQueue {
+    priv heap: Vec<QueueEntry>,
+}
+
+/// Create an empty `EventQueue`.
+pub fn EventQueue.new() -> EventQueue {
+    EventQueue { heap: Vec.new<QueueEntry>() }
+}
+
+/// Return the number of queued entries.
+pub fn EventQueue.len(q: EventQueue) -> u64 {
+    q.heap.len()
+}
+
+/// Return `true` iff the queue has no entries.
+pub fn EventQueue.is_empty(q: EventQueue) -> bool {
+    q.heap.len() == 0u64
+}
+
+priv fn swap_entries(mut heap: Vec<QueueEntry>, i: u64, j: u64) {
+    if i == j {
+        return
+    }
+    let tmp = QueueEntry {
+        time: heap[i].time,
+        seq: heap[i].seq,
+        event: clone_sim_event(heap[i].event),
+    }
+    heap[i] = QueueEntry {
+        time: heap[j].time,
+        seq: heap[j].seq,
+        event: clone_sim_event(heap[j].event),
+    }
+    heap[j] = tmp
+}
+
+priv fn clone_sim_event(ev: SimEvent) -> SimEvent {
+    match ev {
+        .Epoch { e } => SimEvent.Epoch { e },
+        .Boot { node } => SimEvent.Boot { node },
+        .Request { id } => SimEvent.Request { id },
+        .Deliver { to, from, msg, payload } => SimEvent.Deliver { to, from, msg, payload: payload.clone() },
+        .Timer { node, timer, gen } => SimEvent.Timer { node, timer, gen },
+        .ArmCrash { node, fault, countdown } => SimEvent.ArmCrash { node, fault, countdown },
+        .Jump { node, fault, amount } => SimEvent.Jump { node, fault, amount },
+    }
+}
+
+/// Push `entry` into the min-heap and restore the heap invariant.
+pub fn EventQueue.push(mut q: EventQueue, move entry: QueueEntry) {
+    q.heap.push(move entry)
+    let idx = q.heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if entry_lt(q.heap[idx], q.heap[parent]) {
+            swap_entries(mut q.heap, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Pop and return the entry with the smallest `(time, seq)`.
+pub fn EventQueue.pop(mut q: EventQueue) -> Option<QueueEntry> {
+    let n = q.heap.len()
+    if n == 0u64 {
+        return Option.None<QueueEntry>
+    }
+    if n == 1u64 {
+        return match try q.heap.pop() {
+            .Ok(v) => Option.Some(v),
+            .Err(_) => Option.None<QueueEntry>,
+        }
+    }
+    swap_entries(mut q.heap, 0u64, n - 1u64)
+    let top = match try q.heap.pop() {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None<QueueEntry>,
+    }
+    let len = q.heap.len()
+    let idx: u64 = 0u64
+    while true {
+        let left = 2u64 * idx + 1u64
+        if left >= len {
+            break
+        }
+        let right = left + 1u64
+        let smallest = if entry_lt(q.heap[left], q.heap[idx]) { left } else { idx }
+        let smallest2 = if right < len && entry_lt(q.heap[right], q.heap[smallest]) {
+            right
+        } else {
+            smallest
+        }
+        if smallest2 == idx {
+            break
+        }
+        swap_entries(mut q.heap, idx, smallest2)
+        idx = smallest2
+    }
+    top
+}
+
+/// Armed crash state on a node (RFC-0003).
+@derive(Copy, Eq, Show)
+priv struct ArmedCrash {
+    fault: u64,
+    countdown: u32,
+    initial_countdown: u32,
+}
+
+/// Per-node runtime state managed by `World` (RFC-0003#state).
+priv struct NodeCore {
+    up: bool,
+    dead: bool,
+    incarnation: u32,
+    boot_time: u64,
+    armed: Option<ArmedCrash>,
+    drift_ppm: i64,
+    wall_offset: i64,
+    timer_gen: [u32; 8],
+    link_seq: [u64; 8],
+    fragment_seq: u64,
+    rng: NodeRng,
+    files: [SimFile; 4],
+}
+
+priv fn NodeCore.new() -> NodeCore {
+    NodeCore {
+        up: false,
+        dead: false,
+        incarnation: 0u32,
+        boot_time: 0u64,
+        armed: Option.None<ArmedCrash>,
+        drift_ppm: 0i64,
+        wall_offset: 0i64,
+        timer_gen: [0u32; 8],
+        link_seq: [0u64; 8],
+        fragment_seq: 0u64,
+        rng: NodeRng.init(0u64, 0u8, 0u64),
+        files: [SimFile.new(), SimFile.new(), SimFile.new(), SimFile.new()],
+    }
+}
+
+priv fn clone_config(c: Config) -> Config {
+    Config {
+        version: c.version,
+        protocol: c.protocol,
+        bug: c.bug,
+        nodes: c.nodes,
+        max_events: c.max_events,
+        epoch_us: c.epoch_us,
+        latency_min_us: c.latency_min_us,
+        latency_max_us: c.latency_max_us,
+        drop_ppm: c.drop_ppm,
+        dup_ppm: c.dup_ppm,
+        reorder_ppm: c.reorder_ppm,
+        reorder_window_us: c.reorder_window_us,
+        partition_ppm: c.partition_ppm,
+        partition_asym_ppm: c.partition_asym_ppm,
+        crash_ppm: c.crash_ppm,
+        downtime_max_us: c.downtime_max_us,
+        clock_drift_ppm: c.clock_drift_ppm,
+        clock_jump_ppm: c.clock_jump_ppm,
+        clock_jump_max_us: c.clock_jump_max_us,
+        disk_lose_ppm: c.disk_lose_ppm,
+        disk_tear_ppm: c.disk_tear_ppm,
+        rollback_ppm: c.rollback_ppm,
+        client_interval_us: c.client_interval_us,
+    }
+}
+
+priv fn clone_filter(f: FaultFilter) -> FaultFilter {
+    match f {
+        .All => FaultFilter.All,
+        .Only { ids } => FaultFilter.Only { ids: ids.clone() },
+    }
+}
+
+priv struct World {
+    cfg: Config,
+    seed: u64,
+    filter: FaultFilter,
+    now: u64,
+    next_seq: u64,
+    steps: u64,
+    next_msg: u64,
+    current_epoch: u64,
+    blocked: u64,
+    current: u8,
+    violated: bool,
+    first_violation: Option<Violation>,
+    queue: EventQueue,
+    nodes: Vec<NodeCore>,
+    faults: Vec<FiredFault>,
+    writer: EventLogWriter,
+}
+
+priv fn World.empty() -> World {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    let hdr = LogHeader {
+        version: LOG_VERSION,
+        flags: 0u16,
+        seed: 0u64,
+        config: clone_config(cfg),
+    }
+    World {
+        cfg,
+        seed: 0u64,
+        filter: FaultFilter.All,
+        now: 0u64,
+        next_seq: 0u64,
+        steps: 0u64,
+        next_msg: 0u64,
+        current_epoch: 0u64,
+        blocked: 0u64,
+        current: 0u8,
+        violated: false,
+        first_violation: Option.None<Violation>,
+        queue: EventQueue.new(),
+        nodes: Vec.new<NodeCore>(),
+        faults: Vec.new<FiredFault>(),
+        writer: EventLogWriter.new(hdr, false),
+    }
+}
+
+priv fn World.push_event(mut w: World, time: u64, move ev: SimEvent) {
+    let seq = w.next_seq
+    w.next_seq += 1u64
+    EventQueue.push(mut w.queue, QueueEntry { time, seq, event: move ev })
+}
+
+priv fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else {
+        // Two's complement bit pattern matching Lean `intToU64`.
+        let mag = (0i64 - v).to_u64()
+        (0u64.wrapping_sub(mag))
+    }
+}
+
+priv fn World.reset(mut w: World, cfg: Config, seed: u64, filter: FaultFilter, keep_log: bool) -> Vec<LogRecord> {
+    let flags: u16 = match filter {
+        .All => 0u16,
+        .Only { ids: _ } => LOG_FLAG_FILTER_ACTIVE,
+    }
+    let hdr = LogHeader {
+        version: LOG_VERSION,
+        flags,
+        seed,
+        config: clone_config(cfg),
+    }
+    let nodes = Vec.new<NodeCore>()
+    for _ in 0u64..cfg.nodes.to_u64() {
+        nodes.push(NodeCore.new())
+    }
+
+    w.cfg = clone_config(cfg)
+    w.seed = seed
+    w.filter = clone_filter(filter)
+    w.now = 0u64
+    w.next_seq = 0u64
+    w.steps = 0u64
+    w.next_msg = 0u64
+    w.current_epoch = 0u64
+    w.blocked = 0u64
+    w.current = 0u8
+    w.violated = false
+    w.first_violation = Option.None<Violation>
+    w.queue = EventQueue.new()
+    w.nodes = nodes
+    w.faults = Vec.new<FiredFault>()
+    w.writer = EventLogWriter.new(hdr, keep_log)
+
+    // 1. Per-node drift (RFC-0003#initialisation)
+    let init_records = Vec.new<LogRecord>()
+    let d_max = w.cfg.clock_drift_ppm.to_u64()
+    for idx in 0u64..w.cfg.nodes.to_u64() {
+        let node = idx.to_u8()
+        let drift_id = id_drift(node)
+        if d_max > 0u64 && FaultFilter.allows(w.filter, drift_id) {
+            let raw = below(draw(seed, drift_id, 0u64), 2u64 * d_max + 1u64)
+            let d: i64 = raw.to_i64() - d_max.to_i64()
+            w.nodes[idx].drift_ppm = d
+            if d != 0i64 {
+                w.faults.push(FiredFault { id: drift_id, epoch: 0u64 })
+                init_records.push(rec_fault(
+                    0u64,
+                    node,
+                    NO_NODE,
+                    DrawKind.code(DrawKind.Drift),
+                    drift_id,
+                    i64_to_u64_bits(d),
+                ))
+            }
+        }
+    }
+
+    // 2. Push Epoch 0
+    World.push_event(mut w, 0u64, SimEvent.Epoch { e: 0u64 })
+
+    // 3. Push Boot for each node in ascending order
+    for idx in 0u64..w.cfg.nodes.to_u64() {
+        World.push_event(mut w, 0u64, SimEvent.Boot { node: idx.to_u8() })
+    }
+
+    // 4. Push Request 0 if client_interval_us > 0
+    if w.cfg.client_interval_us > 0u32 {
+        World.push_event(mut w, w.cfg.client_interval_us.to_u64(), SimEvent.Request { id: 0u32 })
+    }
+
+    init_records
+}
+
+/// Result of popping the next scheduler event in the main loop.
+pub enum PopOutcome {
+    Empty,
+    Budget,
+    Next { event: SimEvent },
+}
+
+/// Internal engine service backing `SimNet`, `SimDisk`, `SimClock`, `SimRng`, `SimProbe`, and `run`.
+/// Protocols must not declare `needs { SimCore }` (RFC-0003#entry-point).
+pub service SimCore {
+    fn reset(cfg: Config, seed: u64, filter: FaultFilter, keep_log: bool) -> Vec<LogRecord>
+    fn pop_next() -> PopOutcome
+    fn push_event(time: u64, move ev: SimEvent)
+    fn now() -> u64
+    fn node_count() -> u8
+    fn seed() -> u64
+    fn epoch_us() -> u32
+    fn client_interval_us() -> u32
+    fn set_epoch_state(e: u64, blocked: u64)
+    fn prepare_boot(node: u8) -> u32
+    fn is_node_up(node: u8) -> bool
+    fn set_current(node: u8)
+    fn current_node() -> u8
+    fn record_raw(r: LogRecord)
+    fn note_violation(v: Violation)
+    fn is_violated() -> bool
+    fn finish(reason: EndReason) -> RunResult
+    fn net_send(to: NodeId, payload: [u8]) fails { Crash }
+    fn disk_write(file: FileId, offset: u64, bytes: [u8]) fails { Crash }
+    fn disk_fsync(file: FileId) fails { Crash }
+    fn disk_read(file: FileId, offset: u64, len: u64) -> Vec<u8>
+    fn disk_size(file: FileId) -> u64
+    fn clock_mono_us() -> u64
+    fn clock_wall_us() -> u64
+    fn clock_set_timer(timer: TimerId, delay_us: u64)
+    fn clock_cancel_timer(timer: TimerId)
+    fn rng_next_u64() -> u64
+    fn rng_below(n: u64) -> u64
+    fn probe_emit(o: Observation)
+}
+
+priv fn world_slot_new() -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(World.empty())
+}
+
+priv fn world_slot_free(move s: std.sync.Shared<std.sync.Mutex<World>>) {
+    std.sync.Shared.release_mutex<World>(move s)
+}
+
+priv fn observation_to_record(time_us: u64, node: u8, o: Observation) -> LogRecord {
+    match o {
+        .LeaderElected { term } => rec_observe(time_us, node, 1u8, term, 0u64, 0u64),
+        .SteppedDown { term } => rec_observe(time_us, node, 2u8, term, 0u64, 0u64),
+        .EntryAppended { term, index, digest } => rec_observe(time_us, node, 3u8, term, index, digest),
+        .LogTruncated { from } => rec_observe(time_us, node, 4u8, 0u32, from, 0u64),
+        .EntryCommitted { term, index, digest } => rec_observe(time_us, node, 5u8, term, index, digest),
+        .RequestAcked { id, index } => rec_observe(time_us, node, 6u8, id, index, 0u64),
+        .ReadServed { id, applied } => rec_observe(time_us, node, 7u8, id, applied, 0u64),
+        .IndexIssued { id, index } => rec_observe(time_us, node, 8u8, id, index, 0u64),
+        .StatelessSigned { id } => rec_observe(time_us, node, 9u8, id, 0u64, 0u64),
+    }
+}
+
+/// Stateful `SimCore` provider backing the `Sim` layer bundle.
+pub layer SimCoreLayer(): SimCore {
+    let st: std.sync.Shared<std.sync.Mutex<World>> = world_slot_new()
+    defer world_slot_free(move st)
+
+    fn reset(cfg: Config, seed: u64, filter: FaultFilter, keep_log: bool) -> Vec<LogRecord> {
+        std.sync.Shared.with_mutex<World, Vec<LogRecord>>(st) { mut w =>
+            World.reset(mut w, cfg, seed, filter, keep_log)
+        }
+    }
+
+    fn pop_next() -> PopOutcome {
+        std.sync.Shared.with_mutex<World, PopOutcome>(st) { mut w =>
+            match EventQueue.pop(mut w.queue) {
+                .None => PopOutcome.Empty,
+                .Some(entry) => {
+                    if w.steps == w.cfg.max_events.to_u64() {
+                        PopOutcome.Budget
+                    } else if entry.time >= MAX_VIRTUAL_US {
+                        PopOutcome.Budget
+                    } else {
+                        w.now = entry.time
+                        w.steps += 1u64
+                        PopOutcome.Next { event: entry.event }
+                    }
+                },
+            }
+        }
+    }
+
+    fn push_event(time: u64, move ev: SimEvent) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            World.push_event(mut w, time, move ev)
+        }
+    }
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w => w.now }
+    }
+
+    fn node_count() -> u8 {
+        std.sync.Shared.with_mutex<World, u8>(st) { mut w => w.cfg.nodes }
+    }
+
+    fn seed() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w => w.seed }
+    }
+
+    fn epoch_us() -> u32 {
+        std.sync.Shared.with_mutex<World, u32>(st) { mut w => w.cfg.epoch_us }
+    }
+
+    fn client_interval_us() -> u32 {
+        std.sync.Shared.with_mutex<World, u32>(st) { mut w => w.cfg.client_interval_us }
+    }
+
+    fn set_epoch_state(e: u64, blocked: u64) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            w.current_epoch = e
+            w.blocked = blocked
+        }
+    }
+
+    fn prepare_boot(node: u8) -> u32 {
+        std.sync.Shared.with_mutex<World, u32>(st) { mut w =>
+            let idx = node.to_u64()
+            let inc = w.nodes[idx].incarnation
+            w.nodes[idx].up = true
+            w.nodes[idx].boot_time = w.now
+            w.nodes[idx].rng = NodeRng.init(w.seed, node, inc.to_u64())
+            inc
+        }
+    }
+
+    fn is_node_up(node: u8) -> bool {
+        std.sync.Shared.with_mutex<World, bool>(st) { mut w =>
+            w.nodes[node.to_u64()].up
+        }
+    }
+
+    fn set_current(node: u8) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w => w.current = node }
+    }
+
+    fn current_node() -> u8 {
+        std.sync.Shared.with_mutex<World, u8>(st) { mut w => w.current }
+    }
+
+    fn record_raw(r: LogRecord) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            EventLogWriter.push(mut w.writer, r)
+        }
+    }
+
+    fn note_violation(v: Violation) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            if !w.violated {
+                w.violated = true
+                w.first_violation = Option.Some(v)
+                let vr = rec_violation(w.now, v.node, ViolationKind.code(v.kind), v.aux, v.a, v.b)
+                EventLogWriter.push(mut w.writer, vr)
+            }
+        }
+    }
+
+    fn is_violated() -> bool {
+        std.sync.Shared.with_mutex<World, bool>(st) { mut w => w.violated }
+    }
+
+    fn finish(reason: EndReason) -> RunResult {
+        std.sync.Shared.with_mutex<World, RunResult>(st) { mut w =>
+            for n_idx in 0u64..w.cfg.nodes.to_u64() {
+                for f_idx in 0u64..MAX_FILES {
+                    let d_size = SimFile.durable_size(w.nodes[n_idx].files[f_idx])
+                    let d_dig = SimFile.durable_digest(w.nodes[n_idx].files[f_idx])
+                    let rec = rec_disk_image(w.now, n_idx.to_u8(), f_idx.to_u8(), d_size, d_dig)
+                    EventLogWriter.push(mut w.writer, rec)
+                }
+            }
+            let before_end = EventLogWriter.len(w.writer)
+            EventLogWriter.push(mut w.writer, rec_end(w.now, reason, w.steps, before_end))
+
+            let records = EventLogWriter.len(w.writer)
+            let trace_hash = EventLogWriter.trace_hash(w.writer)
+            let hdr_dummy = LogHeader {
+                version: LOG_VERSION,
+                flags: 0u16,
+                seed: 0u64,
+                config: clone_config(w.cfg),
+            }
+            let finished_writer = std.mem.replace(mut w.writer, EventLogWriter.new(hdr_dummy, false))
+            let log = EventLogWriter.into_bytes(move finished_writer)
+            let faults = std.mem.replace(mut w.faults, Vec.new<FiredFault>())
+
+            RunResult {
+                violation: w.first_violation,
+                end: reason,
+                steps: w.steps,
+                records,
+                virtual_us: w.now,
+                faults,
+                trace_hash,
+                log,
+            }
+        }
+    }
+
+    fn net_send(to: NodeId, payload: [u8]) fails { Crash } {
+        let _ = to
+        let _ = payload
+    }
+
+    fn disk_write(file: FileId, offset: u64, bytes: [u8]) fails { Crash } {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            let idx = w.current.to_u64()
+            let f_idx = file.to_u64()
+            let ord = w.nodes[idx].fragment_seq
+            let next_ord = SimFile.write(mut w.nodes[idx].files[f_idx], ord, offset, bytes)
+            w.nodes[idx].fragment_seq = next_ord
+            let rec = rec_write(w.now, w.current, file, bytes.len().to_u32(), offset, fnv1a64(bytes))
+            EventLogWriter.push(mut w.writer, rec)
+        }
+    }
+
+    fn disk_fsync(file: FileId) fails { Crash } {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            let idx = w.current.to_u64()
+            let f_idx = file.to_u64()
+            let record_hist = w.cfg.rollback_ppm > 0u32 && f_idx == 0u64
+            SimFile.fsync(mut w.nodes[idx].files[f_idx], record_hist)
+            let sz = SimFile.size(w.nodes[idx].files[f_idx])
+            let rec = rec_fsync(w.now, w.current, file, sz)
+            EventLogWriter.push(mut w.writer, rec)
+        }
+    }
+
+    fn disk_read(file: FileId, offset: u64, len: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<World, Vec<u8>>(st) { mut w =>
+            let idx = w.current.to_u64()
+            SimFile.read(w.nodes[idx].files[file.to_u64()], offset, len)
+        }
+    }
+
+    fn disk_size(file: FileId) -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
+            let idx = w.current.to_u64()
+            SimFile.size(w.nodes[idx].files[file.to_u64()])
+        }
+    }
+
+    fn clock_mono_us() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
+            let idx = w.current.to_u64()
+            w.now - w.nodes[idx].boot_time
+        }
+    }
+
+    fn clock_wall_us() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
+            1_700_000_000_000_000u64 + w.now
+        }
+    }
+
+    fn clock_set_timer(timer: TimerId, delay_us: u64) {
+        let _ = timer
+        let _ = delay_us
+    }
+
+    fn clock_cancel_timer(timer: TimerId) {
+        let _ = timer
+    }
+
+    fn rng_next_u64() -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
+            let idx = w.current.to_u64()
+            NodeRng.next_u64(mut w.nodes[idx].rng)
+        }
+    }
+
+    fn rng_below(n: u64) -> u64 {
+        std.sync.Shared.with_mutex<World, u64>(st) { mut w =>
+            let idx = w.current.to_u64()
+            NodeRng.below(mut w.nodes[idx].rng, n)
+        }
+    }
+
+    fn probe_emit(o: Observation) {
+        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+            let rec = observation_to_record(w.now, w.current, o)
+            EventLogWriter.push(mut w.writer, rec)
+        }
+    }
+}
+
+/// Simulated `Net` layer backed by `SimCore`.
+pub layer SimNet(): Net needs { SimCore } {
+    fn send(to: NodeId, payload: [u8]) fails { Crash } {
+        SimCore.net_send(to, payload)?
+    }
+}
+
+/// Simulated `Disk` layer backed by `SimCore`.
+pub layer SimDisk(): Disk needs { SimCore } {
+    fn write(file: FileId, offset: u64, bytes: [u8]) fails { Crash } {
+        SimCore.disk_write(file, offset, bytes)?
+    }
+    fn fsync(file: FileId) fails { Crash } {
+        SimCore.disk_fsync(file)?
+    }
+    fn read(file: FileId, offset: u64, len: u64) -> Vec<u8> {
+        SimCore.disk_read(file, offset, len)
+    }
+    fn size(file: FileId) -> u64 {
+        SimCore.disk_size(file)
+    }
+}
+
+/// Simulated `Clock` layer backed by `SimCore`.
+pub layer SimClock(): Clock needs { SimCore } {
+    fn mono_us() -> u64 { SimCore.clock_mono_us() }
+    fn wall_us() -> u64 { SimCore.clock_wall_us() }
+    fn set_timer(timer: TimerId, delay_us: u64) { SimCore.clock_set_timer(timer, delay_us) }
+    fn cancel_timer(timer: TimerId) { SimCore.clock_cancel_timer(timer) }
+}
+
+/// Simulated `Rng` layer backed by `SimCore`.
+pub layer SimRng(): Rng needs { SimCore } {
+    fn next_u64() -> u64 { SimCore.rng_next_u64() }
+    fn below(n: u64) -> u64 { SimCore.rng_below(n) }
+}
+
+/// Simulated `Probe` layer backed by `SimCore` and `Monitor`.
+pub layer SimProbe(): Probe needs { SimCore, Monitor } {
+    fn emit(o: Observation) {
+        let rec = observation_to_record(SimCore.now(), SimCore.current_node(), o)
+        append_and_observe(rec)
+    }
+}
+
+/// Exported simulator layer bundle (RFC-0003#entry-point).
+pub layer Sim = { SimCoreLayer, SimNet, SimDisk, SimClock, SimRng, SimProbe }
+
+priv fn append_and_observe(rec: LogRecord) needs { SimCore, Monitor } {
+    SimCore.record_raw(rec)
+    if !SimCore.is_violated() {
+        if Monitor.observe(rec) is .Some(v) {
+            SimCore.note_violation(v)
+        }
+    }
+}
+
+priv fn finish_handler_call(node: u8, res: Result<(), Crash>) needs { Protocol } {
+    if res is .Err(_) {
+        // Full crash/restart resolution lands in #32; notify protocol cleanup on Crash.
+        Protocol.on_crash(NodeId(node))
+    }
+}
+
+priv fn dispatch_event(ev: SimEvent) needs { Protocol, Monitor, SimCore } {
+    match ev {
+        .Epoch { e } => {
+            SimCore.set_epoch_state(e, 0u64)
+            let now = SimCore.now()
+            append_and_observe(rec_epoch(now, e, 0u64))
+            let next_t = now + SimCore.epoch_us().to_u64()
+            SimCore.push_event(next_t, SimEvent.Epoch { e: e + 1u64 })
+        },
+        .Boot { node } => {
+            let inc = SimCore.prepare_boot(node)
+            append_and_observe(rec_boot(SimCore.now(), node, inc))
+            SimCore.set_current(node)
+            finish_handler_call(node, try Protocol.boot(NodeId(node)))
+        },
+        .Request { id } => {
+            let seed = SimCore.seed()
+            let arg = draw(seed, id_request_arg(id.to_u64()), 0u64)
+            let n_nodes = SimCore.node_count().to_u64()
+            for idx in 0u64..n_nodes {
+                if SimCore.is_violated() {
+                    break
+                }
+                let node = idx.to_u8()
+                if SimCore.is_node_up(node) {
+                    append_and_observe(rec_request(SimCore.now(), node, id.to_u64(), arg))
+                    SimCore.set_current(node)
+                    finish_handler_call(node, try Protocol.on_request(NodeId(node), id, arg))
+                }
+            }
+            if !SimCore.is_violated() {
+                let next_t = SimCore.now() + SimCore.client_interval_us().to_u64()
+                SimCore.push_event(next_t, SimEvent.Request { id: id + 1u32 })
+            }
+        },
+        .Deliver { to, from, msg, payload } => {
+            if !SimCore.is_node_up(to) {
+                append_and_observe(rec_discard(SimCore.now(), to, from, msg))
+            } else {
+                let dig = fnv1a64(payload)
+                append_and_observe(rec_deliver(SimCore.now(), to, from, payload.len().to_u32(), msg, dig))
+                SimCore.set_current(to)
+                finish_handler_call(to, try Protocol.on_message(NodeId(to), NodeId(from), payload))
+            }
+        },
+        .Timer { node, timer, gen } => {
+            let _ = gen
+            if SimCore.is_node_up(node) {
+                append_and_observe(rec_timer(SimCore.now(), node, timer))
+                SimCore.set_current(node)
+                finish_handler_call(node, try Protocol.on_timer(NodeId(node), TimerId(timer)))
+            }
+        },
+        .ArmCrash { node, fault, countdown } => {
+            let _ = node
+            let _ = fault
+            let _ = countdown
+        },
+        .Jump { node, fault, amount } => {
+            let _ = node
+            let _ = fault
+            let _ = amount
+        },
+    }
+}
+
+/// Deterministic simulation entry point (RFC-0003#entry-point).
+/// Resets `SimCore` before starting so repeated runs inside one `provide` block are independent.
+pub fn run(cfg: Config, seed: u64, filter: FaultFilter, keep_log: bool) -> RunResult
+    needs { Protocol, Monitor, SimCore }
+{
+    let init_recs = SimCore.reset(cfg, seed, filter, keep_log)
+    for r in init_recs {
+        append_and_observe(r)
+    }
+
+    let reason = EndReason.Budget
+    while true {
+        match SimCore.pop_next() {
+            .Empty => {
+                reason = EndReason.Quiescent
+                break
+            },
+            .Budget => {
+                reason = EndReason.Budget
+                break
+            },
+            .Next { event } => {
+                dispatch_event(event)
+                if SimCore.is_violated() {
+                    reason = EndReason.Violation
+                    break
+                }
+            },
+        }
+    }
+
+    SimCore.finish(reason)
+}

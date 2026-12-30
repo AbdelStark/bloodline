@@ -1,5 +1,52 @@
 namespace bloodline_examples
 
+priv layer ExternalSilentProtocol(): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } { let _ = node }
+    fn on_message(node: bloodline.NodeId, from: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+    fn on_timer(node: bloodline.NodeId, timer: bloodline.TimerId) fails { bloodline.Crash } {
+        let _ = node
+        let _ = timer
+    }
+    fn on_request(node: bloodline.NodeId, id: u32, arg: u64) fails { bloodline.Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+    }
+    fn on_crash(node: bloodline.NodeId) { let _ = node }
+}
+
+priv layer ExternalNoopMonitor(): bloodline.Monitor {
+    fn observe(r: bloodline.LogRecord) -> Option<bloodline.Violation> {
+        let _ = r
+        Option.None<bloodline.Violation>
+    }
+}
+
 test "examples workspace smoke" {
     assert 1u64 + 1u64 == 2u64
+}
+
+test "external caps:[] package can wire Sim and call bloodline.run" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 3u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { bloodline.Sim, ExternalSilentProtocol(), ExternalNoopMonitor() } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, false)
+    }
+
+    assert res.end == bloodline.EndReason.Budget
+    assert res.steps == 3u64
+    assert res.violation is .None
 }
