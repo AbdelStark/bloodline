@@ -1,4 +1,9 @@
-# bloodline
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/logo/lockup-dark.svg">
+    <img src="branding/logo/lockup-light.svg" alt="bloodline" height="64">
+  </picture>
+</h1>
 
 Deterministic simulation testing framework for distributed protocols, built in Blood with a Lean 4 formal specification and a WebAssembly visualizer target.
 
