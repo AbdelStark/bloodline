@@ -111,7 +111,11 @@ if (isWorkerScope) {
   const getEngine = async (version) => {
     if (!engines.has(version)) {
       const wasmUrl = new URL(`./engine/v${version}/bloodline.wasm`, import.meta.url)
-      engines.set(version, WasmEngine.fromUrl(wasmUrl))
+      const promise = WasmEngine.fromUrl(wasmUrl).catch((err) => {
+        engines.delete(version)
+        throw err
+      })
+      engines.set(version, promise)
     }
     return engines.get(version)
   }

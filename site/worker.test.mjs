@@ -38,39 +38,77 @@ test('WasmEngine runs Raft golden seed 1, handles status-2 exact-size retry, and
   assert.equal(decoded.records.length, 12416)
 })
 
-test('WasmEngine replaces instance after a trap and succeeds on the next call', async () => {
-  // Minimal valid freestanding wasm module whose bl_run traps with `unreachable` on call.
-  // Built cleanly by hand: ABI=1, memory(1), blood_alloc returns 16, blood_free no-op, bl_run unreachable.
-  const realEngine = await WasmEngine.fromBytes(loadWasmBytes())
+// Minimal valid freestanding wasm binary: exports memory(1), bl_abi_version()->1,
+// blood_alloc(i32,i32)->16, blood_free(i32,i32)->void, bl_run(i64,i32,i32,i32,i32)->i64 (unreachable).
+function makeTrappingWasmBytes() {
+  const sec = (id, body) => [id, body.length, ...body]
+  const str = (s) => [s.length, ...[...s].map((c) => c.charCodeAt(0))]
+  const typeSec = sec(1, [
+    4, // 4 function types
+    0x60, 0, 1, 0x7f, // 0: () -> i32
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f, // 1: (i32, i32) -> i32
+    0x60, 2, 0x7f, 0x7f, 0, // 2: (i32, i32) -> ()
+    0x60, 5, 0x7e, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7e, // 3: (i64, i32, i32, i32, i32) -> i64
+  ])
+  const funcSec = sec(3, [4, 0, 1, 2, 3])
+  const memSec = sec(5, [1, 0, 1]) // 1 page min
+  const expSec = sec(7, [
+    5,
+    ...str('memory'), 2, 0,
+    ...str('bl_abi_version'), 0, 0,
+    ...str('blood_alloc'), 0, 1,
+    ...str('blood_free'), 0, 2,
+    ...str('bl_run'), 0, 3,
+  ])
+  const body = (code) => [code.length + 2, 0, ...code, 0x0b]
+  const codeSec = sec(10, [
+    4,
+    ...body([0x41, 0x01]), // i32.const 1
+    ...body([0x41, 0x10]), // i32.const 16
+    ...body([]), // nop
+    ...body([0x00]), // unreachable
+  ])
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...funcSec, ...memSec, ...expSec, ...codeSec])
+}
+
+test('WasmEngine catches traps, discards and replaces the trapped instance, and worker recovers cleanly', async () => {
   const cfg = { ...makeProfile(PROTOCOL.ECHO, 'default'), max_events: 5000 }
   const cfgBytes = encodeConfig(cfg)
 
-  // First verify normal run instantiates once.
+  // 1. Exercise WasmEngine.run's real WebAssembly.RuntimeError trap catch + instance discard.
+  const trapEngine = await WasmEngine.fromBytes(makeTrappingWasmBytes())
+  const t1 = await trapEngine.run(1n, cfgBytes)
+  assert.equal(t1.ok, false)
+  assert.equal(t1.error, 'trap')
+  assert.equal(trapEngine.instantiateCount, 1)
+
+  // Next call must instantiate a fresh replacement instance (count rises to 2).
+  const t2 = await trapEngine.run(1n, cfgBytes)
+  assert.equal(t2.ok, false)
+  assert.equal(t2.error, 'trap')
+  assert.equal(trapEngine.instantiateCount, 2)
+
+  // 2. Real bloodline.wasm succeeds before and after instance replacement.
+  const realEngine = await WasmEngine.fromBytes(loadWasmBytes())
   const r1 = await realEngine.run(3n, cfgBytes)
   assert.equal(r1.ok, true)
   assert.equal(r1.hash, 'a11f30d4e05bfedc')
   assert.equal(realEngine.instantiateCount, 1)
 
-  // Simulate trap replacement: discard instance and verify next run creates a fresh instance and succeeds.
   realEngine.discardInstance()
   const r2 = await realEngine.run(3n, cfgBytes)
   assert.equal(r2.ok, true)
   assert.equal(r2.hash, 'a11f30d4e05bfedc')
   assert.equal(realEngine.instantiateCount, 2)
 
-  // Also test a worker handler receiving a trap from an engine, then succeeding on the next request.
+  // 3. Worker handler returns ok: false on trap, then ok: true with transferable ArrayBuffer on next request.
   let call = 0
   const posted = []
   const handler = createWorkerHandler({
-    getEngine: async () => ({
-      async run(seed, bytes) {
-        call += 1
-        if (call === 1) {
-          return { ok: false, error: 'trap', detail: 'unreachable executed' }
-        }
-        return realEngine.run(seed, bytes)
-      },
-    }),
+    getEngine: async () => {
+      call += 1
+      return call === 1 ? trapEngine : realEngine
+    },
     postMessage: (msg, transfer) => posted.push({ msg, transfer }),
   })
 
