@@ -14,5 +14,9 @@ theorem package_builds : True := trivial
 #print axioms Bloodline.Proofs.Disk.crashKeyed_preserves_synced
 #print axioms Bloodline.Proofs.Disk.crashKeyed_after_fsync
 #print axioms Bloodline.Proofs.Disk.crashKeyed_byte_origin
+#print axioms Bloodline.Proofs.Vein.recover_no_reuse
+#print axioms Bloodline.Proofs.Vein.both_rolled_back_reuses
+#print axioms Bloodline.Proofs.Vein.vein_issued_strictly_increasing
+#print axioms Bloodline.Proofs.Vein.vein_no_reuse
 
 end Bloodline.Audit
