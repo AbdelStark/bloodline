@@ -1,0 +1,188 @@
+namespace bloodline_examples
+
+test "Raft WAL record codecs round-trip and reject malformed bytes" {
+    let hs1 = RaftWalRecord.HardState { term: 3u32, voted_for: Option.Some(1u8) }
+    assert decode_raft_wal_record(encode_raft_wal_record(hs1)) == Option.Some(hs1)
+
+    let hs2 = RaftWalRecord.HardState { term: 0u32, voted_for: Option.None<u8> }
+    assert decode_raft_wal_record(encode_raft_wal_record(hs2)) == Option.Some(hs2)
+
+    let app = RaftWalRecord.Append {
+        index: 5u64,
+        entry: RaftEntry { term: 2u32, id: 9u32, arg: 42u64 },
+    }
+    assert decode_raft_wal_record(encode_raft_wal_record(app)) == Option.Some(app)
+
+    let tr = RaftWalRecord.Truncate { from_idx: 3u64 }
+    assert decode_raft_wal_record(encode_raft_wal_record(tr)) == Option.Some(tr)
+
+    // Reject empty, unknown tag, and truncated payloads.
+    let empty: [u8; 0] = []
+    assert decode_raft_wal_record(empty) is .None
+    let bad_tag: [u8; 6] = [99u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_raft_wal_record(bad_tag) is .None
+    let short_hs: [u8; 3] = [1u8, 0u8, 0u8]
+    assert decode_raft_wal_record(short_hs) is .None
+    let short_app: [u8; 10] = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_raft_wal_record(short_app) is .None
+    let short_tr: [u8; 4] = [3u8, 0u8, 0u8, 0u8]
+    assert decode_raft_wal_record(short_tr) is .None
+}
+
+test "Raft wire message codecs round-trip and reject malformed bytes" {
+    let rv = RaftMessage.RequestVote { term: 4u32, last_index: 12u64, last_term: 3u32 }
+    assert decode_raft_message(encode_raft_message(rv)) == Option.Some(rv)
+
+    let vr = RaftMessage.VoteReply { term: 4u32, granted: true }
+    assert decode_raft_message(encode_raft_message(vr)) == Option.Some(vr)
+
+    let entries = Vec.new<RaftEntry>()
+    entries.push(RaftEntry { term: 2u32, id: 10u32, arg: 99u64 })
+    entries.push(RaftEntry { term: 2u32, id: RAFT_NOOP_ID, arg: 0u64 })
+    let ae = RaftMessage.AppendEntries {
+        term: 5u32,
+        prev_index: 7u64,
+        prev_term: 4u32,
+        commit: 6u64,
+        sent_at: 123_456u64,
+        entries,
+    }
+    assert decode_raft_message(encode_raft_message(ae)) == Option.Some(ae)
+
+    let ar = RaftMessage.AppendReply { term: 5u32, ok: false, match_index: 6u64, sent_at: 123_456u64 }
+    assert decode_raft_message(encode_raft_message(ar)) == Option.Some(ar)
+
+    // Reject empty, unknown tag, and truncated AppendEntries.
+    let empty: [u8; 0] = []
+    assert decode_raft_message(empty) is .None
+    let bad_tag: [u8; 6] = [9u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_raft_message(bad_tag) is .None
+    let short_ae: [u8; 20] = [3u8; 20]
+    assert decode_raft_message(short_ae) is .None
+}
+
+test "Raft WAL replay handles HardState, Append, and Truncate" {
+    let raw = Vec.new<Vec<u8>>()
+    raw.push(encode_raft_wal_record(RaftWalRecord.HardState { term: 1u32, voted_for: Option.Some(0u8) }))
+    raw.push(encode_raft_wal_record(RaftWalRecord.Append {
+        index: 1u64,
+        entry: RaftEntry { term: 1u32, id: 10u32, arg: 100u64 },
+    }))
+    raw.push(encode_raft_wal_record(RaftWalRecord.Append {
+        index: 2u64,
+        entry: RaftEntry { term: 1u32, id: 11u32, arg: 200u64 },
+    }))
+    raw.push(encode_raft_wal_record(RaftWalRecord.Truncate { from_idx: 2u64 }))
+    raw.push(encode_raft_wal_record(RaftWalRecord.HardState { term: 2u32, voted_for: Option.None<u8> }))
+    raw.push(encode_raft_wal_record(RaftWalRecord.Append {
+        index: 2u64,
+        entry: RaftEntry { term: 2u32, id: 12u32, arg: 300u64 },
+    }))
+
+    let pers = replay_raft_wal(raw)
+    assert pers.term == 2u32
+    assert pers.voted_for is .None
+    assert pers.log.len() == 2u64
+    assert pers.log[0] == RaftEntry { term: 1u32, id: 10u32, arg: 100u64 }
+    assert pers.log[1] == RaftEntry { term: 2u32, id: 12u32, arg: 300u64 }
+}
+
+priv layer SeedWalThenBoot(): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let _ = node
+        let rec = bloodline.Wal.open(0u8)?
+        let w = rec.wal
+        if rec.records.len() == 0u64 {
+            // First boot: persist HardState + 2 Appends + Truncate(2) + Append(2).
+            let b = bloodline.WalBatch.begin()
+            bloodline.WalBatch.add(mut b, encode_raft_wal_record(RaftWalRecord.HardState { term: 2u32, voted_for: Option.Some(0u8) }))
+            bloodline.WalBatch.add(mut b, encode_raft_wal_record(RaftWalRecord.Append {
+                index: 1u64,
+                entry: RaftEntry { term: 1u32, id: 7u32, arg: 70u64 },
+            }))
+            bloodline.WalBatch.add(mut b, encode_raft_wal_record(RaftWalRecord.Append {
+                index: 2u64,
+                entry: RaftEntry { term: 1u32, id: 8u32, arg: 80u64 },
+            }))
+            bloodline.WalBatch.add(mut b, encode_raft_wal_record(RaftWalRecord.Truncate { from_idx: 2u64 }))
+            bloodline.WalBatch.add(mut b, encode_raft_wal_record(RaftWalRecord.Append {
+                index: 2u64,
+                entry: RaftEntry { term: 2u32, id: 9u32, arg: 90u64 },
+            }))
+            bloodline.WalBatch.commit(move b, mut w)?
+        } else {
+            let pers = replay_raft_wal(rec.records)
+            let i: u64 = 0u64
+            while i < pers.log.len() {
+                let e = pers.log[i]
+                bloodline.Probe.emit(bloodline.Observation.EntryAppended {
+                    term: e.term,
+                    index: i + 1u64,
+                    digest: raft_entry_digest(e),
+                })
+                i += 1u64
+            }
+            let rn = RaftNode.from_recovered(w, move pers)
+            // Exercise linear Lease acquisition and release via RaftNode.dispose.
+            let prev_lease = std.mem.replace(mut rn.lease, Option.Some(bloodline.Lease.acquire(2u32, 200_000u64)))
+            if move prev_lease is .Some(l) {
+                let _ = bloodline.Lease.release(move l)
+            }
+            RaftNode.dispose(move rn)
+        }
+    }
+
+    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+    fn on_timer(_node: bloodline.NodeId, _timer_id: bloodline.TimerId) fails { bloodline.Crash } {}
+    fn on_request(_node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {
+        // Trigger an operation on file 1 so armed crashes fire after initial WAL commit on file 0.
+        let scratch: [u8; 1] = [1u8]
+        bloodline.Disk.write(1u8, 0u64, scratch)?
+    }
+    fn on_crash(_node: bloodline.NodeId) {}
+}
+
+test "Raft layer boots cleanly, sets election timer, and recovers WAL entries after crash" {
+    // 1. Direct Raft layer boot + clean disposal under calm config.
+    let cfg = bloodline.Config.profile(.Raft, .Calm)
+    cfg.max_events = 30u32
+    let res = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, true)
+    }
+    assert res.violation is .None
+
+    // 2. Recovery after crash emits EntryAppended for the 2 surviving entries and passes Builtin(Raft).
+    let cfg_crash = bloodline.Config.profile(.Echo, .Calm)
+    cfg_crash.nodes = 1u8
+    cfg_crash.crash_ppm = 500_000u32
+    cfg_crash.downtime_max_us = 10_000u32
+    cfg_crash.epoch_us = 50_000u32
+    cfg_crash.max_events = 200u32
+    let res_rec = provide { bloodline.Sim, SeedWalThenBoot(), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg_crash, 1u64, bloodline.FaultFilter.All, true)
+    }
+    assert res_rec.violation is .None
+    let dec = match try bloodline.decode_log(res_rec.log) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let appended_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dec.records.len() {
+        if dec.records[i].kind == bloodline.RecordKind.Observe && dec.records[i].tag == 3u8 {
+            appended_count += 1u64
+        }
+        i += 1u64
+    }
+    // At least one post-crash recovery emitted both surviving entries (indices 1 and 2).
+    assert appended_count >= 2u64
+}

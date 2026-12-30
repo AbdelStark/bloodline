@@ -1,0 +1,489 @@
+namespace bloodline_examples
+
+/// RFC-0009 Raft timing and protocol constants (matching `spec/Bloodline/Raft/Step.lean`).
+pub const RAFT_T_MIN_US: u64 = 150_000u64
+pub const RAFT_HEARTBEAT_US: u64 = 50_000u64
+pub const RAFT_MAX_ENTRIES: u64 = 16u64
+pub const RAFT_DRIFT_BOUND_PPM: u64 = 100_000u64
+pub const RAFT_LEASE_US: u64 = 122_727u64
+pub const RAFT_NOOP_ID: u32 = 0xFFFF_FFFFu32
+pub const RAFT_MAX_LOG_ENTRIES: u64 = 100_000u64
+pub const RAFT_TIMER_ELECTION: u8 = 0u8
+pub const RAFT_TIMER_HEARTBEAT: u8 = 1u8
+
+/// Planted Raft bug modes (RFC-0009#bug-modes).
+@derive(Copy, Eq, Show)
+pub enum RaftBug {
+    None,
+    VoteAmnesia,
+    AckBeforeFsync,
+}
+
+pub fn RaftBug.from_u8(code: u8) -> RaftBug {
+    if code == 1u8 {
+        RaftBug.VoteAmnesia
+    } else if code == 2u8 {
+        RaftBug.AckBeforeFsync
+    } else {
+        RaftBug.None
+    }
+}
+
+/// Node role in Raft (RFC-0009#state).
+@derive(Copy, Eq, Show)
+pub enum RaftRole {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+/// One replicated Raft log entry (1-indexed in Raft, stored 0-indexed in `Vec<RaftEntry>`).
+@derive(Copy, Eq, Show)
+pub struct RaftEntry {
+    term: u32,
+    id: u32,
+    arg: u64,
+}
+
+/// 4-key replicated key-value state machine (RFC-0009#state).
+@derive(Copy, Eq, Show)
+pub struct Kv {
+    vals: [u64; 4],
+}
+
+pub fn Kv.new() -> Kv {
+    Kv { vals: [0u64; 4] }
+}
+
+/// Command digest for `EntryAppended` and `EntryCommitted` observations (OBS-1, `Step.lean:55`):
+/// `fnv1a(LE(e.id: u32) ++ LE(e.arg: u64))`.
+pub fn raft_entry_digest(e: RaftEntry) -> u64 {
+    let buf: [u8; 12] = [0u8; 12]
+    buf[0] = (e.id & 0xFFu32).to_u8()
+    buf[1] = ((e.id >> 8u32) & 0xFFu32).to_u8()
+    buf[2] = ((e.id >> 16u32) & 0xFFu32).to_u8()
+    buf[3] = ((e.id >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..8u64 {
+        buf[4u64 + i] = ((e.arg >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    bloodline.fnv1a64(buf)
+}
+
+/// Raft WAL record payloads persisted on file 0 (RFC-0009#log-records).
+@derive(Copy, Eq, Show)
+pub enum RaftWalRecord {
+    HardState { term: u32, voted_for: Option<u8> },
+    Append { index: u64, entry: RaftEntry },
+    Truncate { from_idx: u64 },
+}
+
+/// Raft wire messages (RFC-0009#messages).
+@derive(Eq, Show)
+pub enum RaftMessage {
+    RequestVote { term: u32, last_index: u64, last_term: u32 },
+    VoteReply { term: u32, granted: bool },
+    AppendEntries {
+        term: u32,
+        prev_index: u64,
+        prev_term: u32,
+        commit: u64,
+        sent_at: u64,
+        entries: Vec<RaftEntry>,
+    },
+    AppendReply { term: u32, ok: bool, match_index: u64, sent_at: u64 },
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (bytes[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+/// Encode a Raft WAL record to canonical little-endian bytes (`Step.lean:64`).
+pub fn encode_raft_wal_record(r: RaftWalRecord) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match r {
+        .HardState { term, voted_for } => {
+            out.push(1u8)
+            push_u32_le(mut out, term)
+            match voted_for {
+                .Some(n) => out.push(n),
+                .None => out.push(255u8),
+            }
+        },
+        .Append { index, entry } => {
+            out.push(2u8)
+            push_u64_le(mut out, index)
+            push_u32_le(mut out, entry.term)
+            push_u32_le(mut out, entry.id)
+            push_u64_le(mut out, entry.arg)
+        },
+        .Truncate { from_idx } => {
+            out.push(3u8)
+            push_u64_le(mut out, from_idx)
+        },
+    }
+    out
+}
+
+/// Decode a Raft WAL record from little-endian bytes (`Step.lean:73`).
+pub fn decode_raft_wal_record(bytes: [u8]) -> Option<RaftWalRecord> {
+    let len = bytes.len()
+    if len == 0u64 {
+        return Option.None<RaftWalRecord>
+    }
+    let tag = bytes[0]
+    if tag == 1u8 {
+        if len != 6u64 {
+            return Option.None<RaftWalRecord>
+        }
+        let term = read_u32_le(bytes, 1u64)
+        let vf_byte = bytes[5]
+        let vf = if vf_byte == 255u8 {
+            Option.None<u8>
+        } else {
+            Option.Some(vf_byte)
+        }
+        return Option.Some(RaftWalRecord.HardState { term, voted_for: vf })
+    }
+    if tag == 2u8 {
+        if len != 25u64 {
+            return Option.None<RaftWalRecord>
+        }
+        let index = read_u64_le(bytes, 1u64)
+        let term = read_u32_le(bytes, 9u64)
+        let id = read_u32_le(bytes, 13u64)
+        let arg = read_u64_le(bytes, 17u64)
+        return Option.Some(RaftWalRecord.Append {
+            index,
+            entry: RaftEntry { term, id, arg },
+        })
+    }
+    if tag == 3u8 {
+        if len != 9u64 {
+            return Option.None<RaftWalRecord>
+        }
+        let from_idx = read_u64_le(bytes, 1u64)
+        return Option.Some(RaftWalRecord.Truncate { from_idx })
+    }
+    Option.None<RaftWalRecord>
+}
+
+/// Encode a Raft wire message to canonical little-endian bytes (`Step.lean:122`).
+pub fn encode_raft_message(m: RaftMessage) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    match m {
+        .RequestVote { term, last_index, last_term } => {
+            out.push(1u8)
+            push_u32_le(mut out, term)
+            push_u64_le(mut out, last_index)
+            push_u32_le(mut out, last_term)
+        },
+        .VoteReply { term, granted } => {
+            out.push(2u8)
+            push_u32_le(mut out, term)
+            out.push(if granted { 1u8 } else { 0u8 })
+        },
+        .AppendEntries { term, prev_index, prev_term, commit, sent_at, entries } => {
+            out.push(3u8)
+            push_u32_le(mut out, term)
+            push_u64_le(mut out, prev_index)
+            push_u32_le(mut out, prev_term)
+            push_u64_le(mut out, commit)
+            push_u64_le(mut out, sent_at)
+            out.push(entries.len().to_u8())
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let e = entries[i]
+                push_u32_le(mut out, e.term)
+                push_u32_le(mut out, e.id)
+                push_u64_le(mut out, e.arg)
+                i += 1u64
+            }
+        },
+        .AppendReply { term, ok, match_index, sent_at } => {
+            out.push(4u8)
+            push_u32_le(mut out, term)
+            out.push(if ok { 1u8 } else { 0u8 })
+            push_u64_le(mut out, match_index)
+            push_u64_le(mut out, sent_at)
+        },
+    }
+    out
+}
+
+/// Decode a Raft wire message from little-endian bytes (`Step.lean:141`).
+pub fn decode_raft_message(bytes: [u8]) -> Option<RaftMessage> {
+    let len = bytes.len()
+    if len == 0u64 {
+        return Option.None<RaftMessage>
+    }
+    let tag = bytes[0]
+    if tag == 1u8 {
+        if len != 17u64 {
+            return Option.None<RaftMessage>
+        }
+        return Option.Some(RaftMessage.RequestVote {
+            term: read_u32_le(bytes, 1u64),
+            last_index: read_u64_le(bytes, 5u64),
+            last_term: read_u32_le(bytes, 13u64),
+        })
+    }
+    if tag == 2u8 {
+        if len != 6u64 {
+            return Option.None<RaftMessage>
+        }
+        return Option.Some(RaftMessage.VoteReply {
+            term: read_u32_le(bytes, 1u64),
+            granted: bytes[5] != 0u8,
+        })
+    }
+    if tag == 3u8 {
+        if len < 34u64 {
+            return Option.None<RaftMessage>
+        }
+        let term = read_u32_le(bytes, 1u64)
+        let prev_index = read_u64_le(bytes, 5u64)
+        let prev_term = read_u32_le(bytes, 13u64)
+        let commit = read_u64_le(bytes, 17u64)
+        let sent_at = read_u64_le(bytes, 25u64)
+        let count = bytes[33].to_u64()
+        if len != 34u64 + count * 16u64 {
+            return Option.None<RaftMessage>
+        }
+        let entries = Vec.new<RaftEntry>()
+        let i: u64 = 0u64
+        while i < count {
+            let off = 34u64 + i * 16u64
+            entries.push(RaftEntry {
+                term: read_u32_le(bytes, off),
+                id: read_u32_le(bytes, off + 4u64),
+                arg: read_u64_le(bytes, off + 8u64),
+            })
+            i += 1u64
+        }
+        return Option.Some(RaftMessage.AppendEntries {
+            term,
+            prev_index,
+            prev_term,
+            commit,
+            sent_at,
+            entries,
+        })
+    }
+    if tag == 4u8 {
+        if len != 22u64 {
+            return Option.None<RaftMessage>
+        }
+        return Option.Some(RaftMessage.AppendReply {
+            term: read_u32_le(bytes, 1u64),
+            ok: bytes[5] != 0u8,
+            match_index: read_u64_le(bytes, 6u64),
+            sent_at: read_u64_le(bytes, 14u64),
+        })
+    }
+    Option.None<RaftMessage>
+}
+
+/// Persistent Raft state reconstructed by replaying WAL records.
+@derive(Eq, Show)
+pub struct RaftPersistent {
+    term: u32,
+    voted_for: Option<u8>,
+    log: Vec<RaftEntry>,
+}
+
+/// Replay raw WAL record payloads into `RaftPersistent` (`Step.lean:181`).
+pub fn replay_raft_wal(raw_records: [Vec<u8>]) -> RaftPersistent {
+    let term: u32 = 0u32
+    let voted_for = Option.None<u8>
+    let log = Vec.new<RaftEntry>()
+    let i: u64 = 0u64
+    while i < raw_records.len() {
+        match decode_raft_wal_record(raw_records[i]) {
+            .Some(rec) => match rec {
+                .HardState { term: t, voted_for: vf } => {
+                    term = t
+                    voted_for = vf
+                },
+                .Append { index: _, entry } => {
+                    log.push(entry)
+                },
+                .Truncate { from_idx } => {
+                    let keep = if from_idx == 0u64 { 0u64 } else { from_idx - 1u64 }
+                    while log.len() > keep {
+                        match try log.pop() {
+                            .Ok(_) => {},
+                            .Err(_) => break,
+                        }
+                    }
+                },
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    RaftPersistent { term, voted_for, log }
+}
+
+/// Linear per-node Raft state owning the leadership `Lease` token and `Wal` handle (RFC-0009#state).
+pub linear struct RaftNode {
+    lease: Option<bloodline.Lease>,
+    wal: bloodline.Wal,
+    term: u32,
+    voted_for: Option<u8>,
+    log: Vec<RaftEntry>,
+    role: RaftRole,
+    commit: u64,
+    applied: u64,
+    votes: u8,
+    next_idx: [u64; 8],
+    matched: [u64; 8],
+    ack_sent_at: [Option<u64>; 8],
+    last_leader_contact: Option<u64>,
+    kv: Kv,
+    proposed: Vec<(u64, u32)>,
+}
+
+/// Consume `node`, releasing any held leadership `Lease` token (cannot fail).
+pub fn RaftNode.dispose(move node: RaftNode) {
+    let RaftNode {
+        lease,
+        wal: _,
+        term: _,
+        voted_for: _,
+        log: _,
+        role: _,
+        commit: _,
+        applied: _,
+        votes: _,
+        next_idx: _,
+        matched: _,
+        ack_sent_at: _,
+        last_leader_contact: _,
+        kv: _,
+        proposed: _,
+    } = move node
+    if move lease is .Some(l) {
+        let _ = bloodline.Lease.release(move l)
+    }
+}
+
+/// Construct a freshly booted follower `RaftNode` from its open `Wal` and replayed `RaftPersistent` state.
+pub fn RaftNode.from_recovered(wal: bloodline.Wal, move pers: RaftPersistent) -> RaftNode {
+    RaftNode {
+        lease: Option.None<bloodline.Lease>,
+        wal,
+        term: pers.term,
+        voted_for: pers.voted_for,
+        log: move pers.log,
+        role: RaftRole.Follower,
+        commit: 0u64,
+        applied: 0u64,
+        votes: 0u8,
+        next_idx: [1u64; 8],
+        matched: [0u64; 8],
+        ack_sent_at: [Option.None<u64>; 8],
+        last_leader_contact: Option.Some(0u64),
+        kv: Kv.new(),
+        proposed: Vec.new<(u64, u32)>(),
+    }
+}
+
+priv fn raft_slots_new() -> std.sync.Shared<std.sync.Mutex<Vec<Option<RaftNode>>>> {
+    let v = Vec.new<Option<RaftNode>>()
+    for _i in 0u64..8u64 {
+        v.push(Option.None<RaftNode>)
+    }
+    std.sync.Shared.new_mutex<Vec<Option<RaftNode>>>(move v)
+}
+
+priv fn raft_slots_free(move st: std.sync.Shared<std.sync.Mutex<Vec<Option<RaftNode>>>>) {
+    std.sync.Shared.release_mutex_with<Vec<Option<RaftNode>>>(move st) { move slots =>
+        std.Vec.drain_with<Option<RaftNode>>(move slots) { move opt =>
+            if move opt is .Some(n) {
+                RaftNode.dispose(move n)
+            }
+        }
+    }
+}
+
+/// Raft reference protocol layer (RFC-0009; `boot` & `on_crash` in #49, elections/replication/leases in #50-#52).
+pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<Option<RaftNode>>>> = raft_slots_new()
+    defer raft_slots_free(move st)
+
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let _ = node_count
+        let _ = bug
+        let idx = node.to_u64()
+        let recovered = bloodline.Wal.open(0u8)?
+        let pers = replay_raft_wal(recovered.records)
+
+        let i: u64 = 0u64
+        while i < pers.log.len() {
+            let e = pers.log[i]
+            bloodline.Probe.emit(bloodline.Observation.EntryAppended {
+                term: e.term,
+                index: i + 1u64,
+                digest: raft_entry_digest(e),
+            })
+            i += 1u64
+        }
+
+        let delay = RAFT_T_MIN_US + bloodline.Rng.below(RAFT_T_MIN_US)
+        bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, delay)
+
+        let rn = RaftNode.from_recovered(recovered.wal, move pers)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+    }
+
+    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+
+    fn on_timer(_node: bloodline.NodeId, _timer_id: bloodline.TimerId) fails { bloodline.Crash } {}
+
+    fn on_request(_node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {}
+
+    fn on_crash(node: bloodline.NodeId) {
+        let idx = node.to_u64()
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        if move got is .Some(rn) {
+            RaftNode.dispose(move rn)
+        }
+    }
+}
