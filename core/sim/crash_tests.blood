@@ -1,0 +1,210 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct CrashToyStats {
+    boots: u64,
+    crashes: u64,
+    reqs_finished: u64,
+    swallowed_extra_failed: u64,
+}
+
+priv layer ThreeOpProtocol(
+    st: std.sync.Shared<std.sync.Mutex<CrashToyStats>>,
+    swallow_crash: bool,
+    write_in_boot: bool,
+): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+        std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.boots += 1u64 }
+        if write_in_boot {
+            let b: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+            Disk.write(0u8, 0u64, b)?
+            Disk.fsync(0u8)?
+        }
+    }
+
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = timer
+    }
+
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+        let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        if swallow_crash {
+            let r1 = try Disk.write(0u8, 0u64, data)
+            if r1 is .Err(_) {
+                // INV-DEAD: subsequent visible ops must also fail and have no effect.
+                let r2 = try Disk.fsync(0u8)
+                let r3 = try Net.send(1u8, data)
+                if r2 is .Err(_) && r3 is .Err(_) {
+                    std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.swallowed_extra_failed += 1u64 }
+                }
+                return
+            }
+            let _ = try Disk.fsync(0u8)
+            let _ = try Net.send(1u8, data)
+            return
+        }
+        Disk.write(0u8, 0u64, data)?
+        Disk.fsync(0u8)?
+        Net.send(1u8, data)?
+        std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.reqs_finished += 1u64 }
+    }
+
+    fn on_crash(node: NodeId) {
+        let _ = node
+        std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.crashes += 1u64 }
+    }
+}
+
+priv layer CrashTestNoopMonitor(): Monitor {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        let _ = r
+        Option.None<Violation>
+    }
+}
+
+test "crash at every visible operation index k=0,1,2 satisfies INV-BEFORE and INV-ONCE" {
+    for k in 1u32..4u32 {
+        let stats = std.sync.Shared.new_mutex<CrashToyStats>(CrashToyStats {
+            boots: 0u64,
+            crashes: 0u64,
+            reqs_finished: 0u64,
+            swallowed_extra_failed: 0u64,
+        })
+        let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+        cfg.nodes = 2u8
+        cfg.max_events = 20u32
+        cfg.client_interval_us = 0u32
+
+        let res = provide { Sim, ThreeOpProtocol(stats, false, false), CrashTestNoopMonitor() } {
+            let _ = SimCore.reset(cfg, 1u64, FaultFilter.All, true)
+            // Boot node 0, arm crash with countdown k (1=write, 2=fsync, 3=send), then send a Request.
+            let _ = SimCore.prepare_boot(0u8)
+            let arm = SimCore.handle_arm_crash(0u8, id_crash(0u8, 1u64), k)
+            assert arm is .Armed
+            SimCore.set_current(0u8)
+            let r = try Protocol.on_request(0u8, 0u32, 0u64)
+            assert r is .Err(_)
+            assert SimCore.is_node_dead(0u8)
+            let recs = SimCore.begin_crash(0u8, id_crash(0u8, 1u64), true)
+            for rec in recs {
+                SimCore.record_raw(rec)
+            }
+            Protocol.on_crash(0u8)
+            SimCore.finish_crash(0u8, id_crash(0u8, 1u64))
+            SimCore.finish(EndReason.Budget)
+        }
+
+        let snap = std.sync.Shared.with_mutex<CrashToyStats, CrashToyStats>(stats) { mut s => s }
+        assert snap.crashes == 1u64
+        assert snap.reqs_finished == 0u64
+        std.sync.Shared.release_mutex<CrashToyStats>(move stats)
+
+        match try decode_log(res.log) {
+            .Ok(decoded) => {
+                let writes: u64 = 0u64
+                let fsyncs: u64 = 0u64
+                let saw_crash_at_op = false
+                for r in decoded.records {
+                    if r.kind == RecordKind.Write { writes += 1u64 }
+                    if r.kind == RecordKind.Fsync { fsyncs += 1u64 }
+                    if r.kind == RecordKind.Crash && r.tag == 1u8 { saw_crash_at_op = true }
+                }
+                assert saw_crash_at_op
+                // INV-BEFORE: failing op had no effect.
+                if k == 1u32 {
+                    assert writes == 0u64 && fsyncs == 0u64
+                } else if k == 2u32 {
+                    assert writes == 1u64 && fsyncs == 0u64
+                } else {
+                    assert writes == 1u64 && fsyncs == 1u64
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "protocol that swallows Crash still crashes, satisfies INV-DEAD, and restarts" {
+    let stats = std.sync.Shared.new_mutex<CrashToyStats>(CrashToyStats {
+        boots: 0u64,
+        crashes: 0u64,
+        reqs_finished: 0u64,
+        swallowed_extra_failed: 0u64,
+    })
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 60u32
+    cfg.epoch_us = 10_000u32
+    cfg.crash_ppm = 1_000_000u32
+    cfg.downtime_max_us = 5_000u32
+    cfg.client_interval_us = 2_000u32
+
+    let res = provide { Sim, ThreeOpProtocol(stats, true, false), CrashTestNoopMonitor() } {
+        run(cfg, 42u64, FaultFilter.All, true)
+    }
+
+    let snap = std.sync.Shared.with_mutex<CrashToyStats, CrashToyStats>(stats) { mut s => s }
+    // Nodes must have crashed, rebooted (> initial 2 boots), and observed INV-DEAD on swallowed Crash.
+    assert snap.crashes > 0u64
+    assert snap.boots > 2u64
+    assert snap.swallowed_extra_failed > 0u64
+    std.sync.Shared.release_mutex<CrashToyStats>(move stats)
+    assert res.faults.len() > 0u64
+}
+
+test "crash during boot triggers on_crash and reschedules boot with incremented incarnation" {
+    let stats = std.sync.Shared.new_mutex<CrashToyStats>(CrashToyStats {
+        boots: 0u64,
+        crashes: 0u64,
+        reqs_finished: 0u64,
+        swallowed_extra_failed: 0u64,
+    })
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 10u32
+    cfg.downtime_max_us = 1_000u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, ThreeOpProtocol(stats, false, true), CrashTestNoopMonitor() } {
+        let _ = SimCore.reset(cfg, 7u64, FaultFilter.All, true)
+        let _ = SimCore.prepare_boot(0u8)
+        let arm = SimCore.handle_arm_crash(0u8, id_crash(0u8, 1u64), 1u32)
+        assert arm is .Armed
+        SimCore.set_current(0u8)
+        let r = try Protocol.boot(0u8)
+        assert r is .Err(_)
+        assert SimCore.is_node_dead(0u8)
+        let recs = SimCore.begin_crash(0u8, id_crash(0u8, 1u64), true)
+        for rec in recs {
+            SimCore.record_raw(rec)
+        }
+        Protocol.on_crash(0u8)
+        SimCore.finish_crash(0u8, id_crash(0u8, 1u64))
+
+        // Arming a node while it is down must be ignored.
+        let ignored = SimCore.handle_arm_crash(0u8, id_crash(0u8, 2u64), 0u32)
+        assert ignored is .Ignored
+
+        // Next boot has incarnation 1.
+        let next_inc = SimCore.prepare_boot(0u8)
+        assert next_inc == 1u32
+        SimCore.finish(EndReason.Budget)
+    }
+
+    let snap = std.sync.Shared.with_mutex<CrashToyStats, CrashToyStats>(stats) { mut s => s }
+    assert snap.boots == 1u64
+    assert snap.crashes == 1u64
+    std.sync.Shared.release_mutex<CrashToyStats>(move stats)
+    assert res.faults.len() == 1u64
+}
