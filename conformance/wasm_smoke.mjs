@@ -191,6 +191,25 @@ export async function verifyWasmModule(wasmBytes) {
   };
 }
 
+/**
+ * Format a concise Markdown summary for `$GITHUB_STEP_SUMMARY` (RFC-0015, RFC-0016).
+ */
+export function formatWasmSummary(stats) {
+  const pct = ((stats.gzipBytes / MAX_WASM_GZIP_BYTES) * 100).toFixed(1);
+  return [
+    '### WebAssembly module',
+    '',
+    '| Metric | Value |',
+    '| --- | --- |',
+    `| Status | **PASS** |`,
+    `| Imports | ${stats.imports} (required: 0) |`,
+    `| Raw size | ${stats.rawBytes} B |`,
+    `| Gzip-9 size | ${stats.gzipBytes} B / ${MAX_WASM_GZIP_BYTES} B (${pct}%) |`,
+    '',
+    '',
+  ].join('\n');
+}
+
 async function main() {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const argPath = process.argv[2];
@@ -211,6 +230,9 @@ async function main() {
 
     const wasmBytes = fs.readFileSync(wasmPath);
     const stats = await verifyWasmModule(wasmBytes);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatWasmSummary(stats), 'utf8');
+    }
     console.log(
       `ok: wasm smoke passed (imports=${stats.imports}, raw=${stats.rawBytes}B, gzip=${stats.gzipBytes}B / ${MAX_WASM_GZIP_BYTES}B)`,
     );

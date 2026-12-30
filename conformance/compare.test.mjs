@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   compareRuns,
   diffLogs,
   fnv1a64Hex,
   formatDivergenceReport,
+  formatMarkdownSummary,
   generateRandomRuns,
   parseCliArgs,
   validateConfigBytes,
+  writeFailureArtifacts,
 } from './compare.mjs';
 
 function makeSyntheticLog(recordCount, seed = 42n) {
@@ -202,6 +207,49 @@ test('generateRandomRuns is deterministic, validates all configs, and hits bound
     for (const r of generateRandomRuns(50, 99n, { protocol: proto })) {
       validateConfigBytes(Buffer.from(r.configB64, 'base64url'));
     }
+  }
+});
+
+test('formatMarkdownSummary and writeFailureArtifacts capture reproducible divergence artifacts', async () => {
+  const logA = makeSyntheticLog(10);
+  const logB = Buffer.from(logA);
+  logB[96 + 5 * 32 + 12] ^= 0x02; // record 5, field aux
+
+  const runs = [{ profile: 'default', protocol: 'echo', nodes: 3, bug: 'none', seed: '7' }];
+  const summary = await compareRuns(runs, {
+    engines: ['lean', 'native'],
+    runEngineFn: async (eng) => (eng === 'lean' ? logA : logB),
+  });
+  assert.equal(summary.failures.length, 1);
+
+  const md = formatMarkdownSummary(summary, {
+    engines: ['lean', 'native'],
+    modeLabel: 'protocol=echo',
+    elapsedMs: 42,
+  });
+  assert.match(md, /\*\*FAIL\*\*/);
+  assert.match(md, /0 \/ 1/);
+  assert.match(md, /event_index=5/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodline-fail-art-'));
+  try {
+    writeFailureArtifacts(tmpDir, summary.failures[0], ['lean', 'native']);
+    const meta = JSON.parse(fs.readFileSync(path.join(tmpDir, 'input.json'), 'utf8'));
+    assert.equal(meta.seed, '7');
+    assert.ok(meta.config_b64url && meta.config_b64url.length === 107);
+    assert.match(meta.reproduce, /bloodline replay --chaos /);
+
+    const reportText = fs.readFileSync(path.join(tmpDir, 'report.txt'), 'utf8');
+    assert.match(reportText, /event_index=5/);
+
+    const savedLean = fs.readFileSync(path.join(tmpDir, 'lean.log'));
+    const savedNative = fs.readFileSync(path.join(tmpDir, 'native.log'));
+    const reproDiff = diffLogs(savedLean, savedNative);
+    assert.equal(reproDiff.equal, false);
+    assert.equal(reproDiff.eventIndex, 5);
+    assert.equal(reproDiff.field, 'aux');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

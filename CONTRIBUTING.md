@@ -82,6 +82,20 @@ Every compiler refusal that `bloodline` relies on (FR2 capability purity, FR4 li
   node conformance/wasm_smoke.mjs /tmp/bloodline.wasm
   ```
 
+### Reproducing a CI failure
+
+The `conformance` and `wasm` jobs append Markdown tables to the GitHub Actions job summary (runs compared per engine, first divergence, and wasm module size vs. the 204,800-byte gzip budget). When `conformance` fails, it also uploads a `conformance-failures` artifact (retained for 14 days) containing:
+
+- `input.json`: the failing `seed`, canonical 107-character `config_b64url`, and copy-pasteable `bloodline replay --chaos <config_b64url> --seed <seed>` command.
+- `report.txt`: the exact 0-based `event_index`, differing field, 5 preceding decoded records, and both engines' decoded records.
+- `lean.log`, `native.log`, and `wasm.log`: the raw binary event logs produced by each engine.
+
+To reproduce locally, copy the command from `input.json` (or from the job summary) and run:
+
+```sh
+blood run bloodline_cli.main -- replay --chaos <config_b64url> --seed <seed> --print
+```
+
 ## Licence
 
 All contributions are accepted under the [MIT License](LICENSE). Every third-party file keeps its notice.
