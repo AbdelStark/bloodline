@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  compareRuns,
+  diffLogs,
+  fnv1a64Hex,
+  formatDivergenceReport,
+  parseCliArgs,
+} from './compare.mjs';
+
+function makeSyntheticLog(recordCount, seed = 42n) {
+  const buf = Buffer.alloc(96 + recordCount * 32);
+  buf.write('BLDL', 0, 'ascii');
+  buf.writeUInt16LE(1, 4);
+  buf.writeUInt16LE(0, 6);
+  buf.writeBigUInt64LE(seed, 8);
+  buf.writeUInt8(1, 16); // version = 1
+  buf.writeUInt8(3, 17); // protocol = Echo
+
+  for (let i = 0; i < recordCount; i++) {
+    const off = 96 + i * 32;
+    buf.writeBigUInt64LE(BigInt((i + 1) * 1000), off); // time_us
+    buf.writeUInt8(i === recordCount - 1 ? 16 : 4, off + 8); // End or Send
+    buf.writeUInt8(i % 3, off + 9); // node
+    buf.writeUInt8((i + 1) % 3, off + 10); // peer
+    buf.writeUInt8(0, off + 11); // tag
+    buf.writeUInt32LE(100 + i, off + 12); // aux
+    buf.writeBigUInt64LE(BigInt(i), off + 16); // a
+    buf.writeBigUInt64LE(BigInt(i * 17), off + 24); // b
+  }
+  return buf;
+}
+
+test('diffLogs passes on identical logs', () => {
+  const logA = makeSyntheticLog(12);
+  const logB = Buffer.from(logA);
+  const res = diffLogs(logA, logB);
+  assert.equal(res.equal, true);
+});
+
+test('diffLogs reports exact 0-based event index, field name, and 5 preceding records on 1-byte flip', () => {
+  const logA = makeSyntheticLog(12);
+  const logB = Buffer.from(logA);
+
+  // Flip 1 byte in record index 7, field `aux` (offset 12..15 within record).
+  const targetEvent = 7;
+  const byteOff = 96 + targetEvent * 32 + 13;
+  logB[byteOff] ^= 0x01;
+
+  const diff = diffLogs(logA, logB);
+  assert.equal(diff.equal, false);
+  assert.equal(diff.location, 'record');
+  assert.equal(diff.eventIndex, targetEvent);
+  assert.equal(diff.field, 'aux');
+  assert.deepEqual(diff.differingFields, ['aux']);
+  assert.equal(diff.preceding.length, 5);
+  assert.deepEqual(
+    diff.preceding.map((r) => r.index),
+    [2, 3, 4, 5, 6],
+  );
+  assert.equal(diff.recA.index, 7);
+  assert.equal(diff.recB.index, 7);
+  assert.notEqual(diff.recA.aux, diff.recB.aux);
+
+  const report = formatDivergenceReport('default echo 3 none 42', diff);
+  assert.match(report, /event_index=7/);
+  assert.match(report, /field: aux/);
+  assert.match(report, /preceding 5 record\(s\)/);
+  assert.match(report, /lean\s*:/);
+  assert.match(report, /native\s*:/);
+});
+
+test('diffLogs reports exact field for header mutation and other record fields', () => {
+  const logA = makeSyntheticLog(4);
+  const logB = Buffer.from(logA);
+  logB[10] ^= 0x80; // header seed byte
+  const headerDiff = diffLogs(logA, logB);
+  assert.equal(headerDiff.equal, false);
+  assert.equal(headerDiff.location, 'header');
+  assert.equal(headerDiff.field, 'seed');
+
+  const logC = Buffer.from(logA);
+  logC[96 + 2 * 32 + 24] ^= 0x04; // record 2, field b
+  const recDiff = diffLogs(logA, logC);
+  assert.equal(recDiff.equal, false);
+  assert.equal(recDiff.eventIndex, 2);
+  assert.equal(recDiff.field, 'b');
+  assert.equal(recDiff.preceding.length, 2);
+});
+
+test('compareRuns treats a crashed engine as a hard failure, never a skip', async () => {
+  const log = makeSyntheticLog(6);
+  const runs = [{ profile: 'default', protocol: 'echo', nodes: 3, bug: 'none', seed: '1' }];
+
+  const result = await compareRuns(runs, {
+    engines: ['lean', 'native'],
+    runEngineFn: async (eng) => {
+      if (eng === 'native') {
+        throw new Error('native engine crashed (exit 101): trap');
+      }
+      return log;
+    },
+  });
+
+  assert.equal(result.total, 1);
+  assert.equal(result.passed, 0);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.failures[0].kind, 'crash');
+  assert.equal(result.failures[0].engine, 'native');
+  assert.match(result.failures[0].message, /CRASH/);
+});
+
+test('compareRuns passes identical logs and catches golden hash mismatch', async () => {
+  const log = makeSyntheticLog(6);
+  const hash = fnv1a64Hex(log);
+  const runs = [{ profile: 'default', protocol: 'echo', nodes: 3, bug: 'none', seed: '1' }];
+  const key = 'default\techo\t3\tnone\t1';
+
+  const okRes = await compareRuns(runs, {
+    engines: ['lean', 'native'],
+    goldenMap: new Map([[key, { traceHash: hash }]]),
+    runEngineFn: async () => Buffer.from(log),
+  });
+  assert.equal(okRes.passed, 1);
+  assert.equal(okRes.failures.length, 0);
+
+  const badRes = await compareRuns(runs, {
+    engines: ['lean', 'native'],
+    goldenMap: new Map([[key, { traceHash: '0000000000000000' }]]),
+    runEngineFn: async () => Buffer.from(log),
+  });
+  assert.equal(badRes.passed, 0);
+  assert.equal(badRes.failures.length, 1);
+  assert.equal(badRes.failures[0].kind, 'golden_mismatch');
+});
+
+test('parseCliArgs validates engines, protocol, and flags', () => {
+  const opts = parseCliArgs(['--engines', 'lean,native', '--set', 'shared', '--protocol', 'echo', '--jobs', '4']);
+  assert.deepEqual(opts.engines, ['lean', 'native']);
+  assert.equal(opts.protocol, 'echo');
+  assert.equal(opts.jobs, 4);
+
+  assert.throws(() => parseCliArgs(['--engines', 'bogus']), /unsupported engine/);
+  assert.throws(() => parseCliArgs(['--protocol', 'bogus']), /unsupported protocol/);
+  assert.throws(() => parseCliArgs(['--unknown']), /unknown argument/);
+});

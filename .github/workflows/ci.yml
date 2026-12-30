@@ -138,6 +138,39 @@ jobs:
       - name: Verify golden conformance table
         run: node conformance/check-golden.mjs --jobs 4
 
+  conformance:
+    name: conformance
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Build Lean specification
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          auto-config: false
+          build: true
+          use-mathlib-cache: false
+          use-github-cache: true
+          lake-package-directory: spec
+
+      - name: Build native bloodline CLI
+        run: blood build bloodline_cli.main -o /tmp/bloodline-native
+
+      - name: Compare Lean and native logs byte for byte (Echo shared set)
+        run: node conformance/compare.mjs --engines lean,native --set shared --protocol echo --native-bin /tmp/bloodline-native --jobs 4
+
   site:
     name: site
     timeout-minutes: 15
@@ -182,6 +215,7 @@ jobs:
       - docs
       - gates
       - spec
+      - conformance
       - site
     timeout-minutes: 10
     runs-on: ubuntu-24.04
