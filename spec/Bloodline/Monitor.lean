@@ -131,7 +131,7 @@ structure MonitorState where
   committed     : Array CommittedEntry := #[]
   highestAcked  : UInt64 := 0
   requestMinAck : List (UInt32 × UInt64) := []
-  issuedIndices : List UInt64 := []
+  issuedIndices : List (UInt8 × UInt64) := []
   deriving Repr
 
 private def lookupAssoc [BEq κ] : List (κ × ν) → κ → Option ν
@@ -322,10 +322,10 @@ def step (st : MonitorState) (r : Log.Record) : MonitorState × Option Log.Recor
           let index := r.a
           if st.set != .vein then
             (st, none)
-          else if st.issuedIndices.elem index then
+          else if st.issuedIndices.elem (node, index) then
             (st, some (mkViol r.timeUs node .indexReused reqId index index))
           else
-            ({ st with issuedIndices := index :: st.issuedIndices }, none)
+            ({ st with issuedIndices := (node, index) :: st.issuedIndices }, none)
 
       | some .statelessSigned =>
           (st, none)
