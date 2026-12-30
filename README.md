@@ -85,7 +85,8 @@ The simulator is real. The interesting protocols are still on their way from the
 | Event loop, network, disk, faults | Yes | Yes |
 | Monitors | Yes | Yes |
 | `echo` protocol | Yes | Yes |
-| `raft` and `vein` protocols | Yes | Not yet |
+| `raft` protocol | Yes | Started with elections, does not run yet |
+| `vein` protocol | Yes | Not yet |
 | Planted bugs that the monitors must find | Yes | Not yet |
 | `run` and `replay` commands | | Yes |
 | Shrinking a failure to its smallest cause | | Not yet |
@@ -129,8 +130,8 @@ About the **Lean model**, not the Blood code:
 | `conformance/` | Comparison of the engines, golden table and programs that must not compile |
 | `cli/` | The `bloodline` command |
 | `wasm/` | WebAssembly entry points |
-| `live/` | Host loopback adapters |
-| `bench/` | Benchmark runner |
+| `live/` | Smoke tests over the real host. Empty for now |
+| `bench/` | Benchmarks. Empty for now |
 | `docs/` | Specification, RFCs and roadmap |
 | `site/` | Website |
 
