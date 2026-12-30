@@ -101,6 +101,19 @@ site/
 
 Plain HTML, CSS and ES modules, no framework and no bundler. `build.mjs` copies files, renders the guides with one pinned Markdown dependency, and inserts proof status and benchmark figures from CI artifacts. The landing page displays numbers only from those artifacts.
 
+Developer guides in `docs/guide/`, as listed in the PRD:
+
+| Guide | Content |
+|---|---|
+| `getting-started.md` | Install the pinned toolchain, run a seed, replay, shrink, open the link |
+| `writing-a-protocol.md` | The five services, handlers, tokens and crash paths, live layers |
+| `faults-and-profiles.md` | Every config field, the named profiles, what each fault does |
+| `finding-and-shrinking.md` | Campaigns, monitors, custom monitors, plan files |
+| `lean-specification.md` | What is proved, what is assumed, how to run the emitter and audit |
+| `external-libraries.md` | Putting a library under test, with `sanguine` (`Vein` over `Disk`) and `bloodtorch` (seeded sampling over `Rng`) as the two examples |
+
+Code in the guides is compiled in CI. The `bloodtorch` example is a sketch against its product description until that project has a release, and says so.
+
 `site/` is currently listed in `.gitignore`; that entry must be replaced by the build output directory, `site-dist/`.
 
 ### Security

@@ -134,7 +134,7 @@ A protocol that catches `Crash` and returns normally gains nothing: the engine c
 | Directory | Package | `caps` | `ffi` | Contents |
 |---|---|---|---|---|
 | `core/` | `bloodline` | `[]` | none | `effects`, `sim`, `check`, `shrink` |
-| `examples/` | `bloodline_examples` | `[]` | none | `raft`, `vein` |
+| `examples/` | `bloodline_examples` | `[]` | none | `raft`, `vein`, `echo` |
 | `wasm/` | `bloodline_wasm` | `[]` | `symbols: ["bl_*"]` | exported functions only |
 | `live/` | `bloodline_live` | `[.Fs, .Clock, .Random]` | none | loopback adapters |
 | `cli/` | `bloodline_cli` | `[.Fs, .Stdio, .Env, .Scheduler]` | none | command line |

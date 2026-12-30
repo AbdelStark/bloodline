@@ -25,7 +25,7 @@ Dependencies point from the outer packages to `core/`. `core/` depends on nothin
 | sim | `core/sim` | Config, keyed randomness, event loop, network, disk, clocks, log writer | 0002, 0003, 0004, 0006 |
 | check | `core/check` | `Monitor` service and built-in checks | 0007 |
 | shrink | `core/shrink` | Delta debugging, plan type | 0008 |
-| examples | `examples/raft`, `examples/vein` | Reference protocols with bug modes; `run_protocol` | 0009, 0010 |
+| examples | `examples/raft`, `examples/vein`, `examples/echo` | Reference protocols with bug modes; conformance workload; `run_protocol` | 0009, 0010, 0012 |
 | live | `live/` | Smoke-test layers over the host | 0001 |
 | cli | `cli/` | Commands, parallel seeds, plan files | 0013 |
 | wasm | `wasm/` | Three exported functions | 0014 |

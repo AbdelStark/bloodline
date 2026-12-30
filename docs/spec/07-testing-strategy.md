@@ -39,7 +39,7 @@ There is no coverage percentage target. Each rule in an RFC has a test, and the 
 | FR8 parity and isolation | Conformance with Lean; isolation check |
 | FR9 benchmarks and deployment | Schema test; size gate; job dependencies |
 | M1 | `spec` job; emitter determinism test |
-| M2 | Conformance shared set on native and wasm; compile-fail suite |
+| M2 | Conformance on the Echo runs of the shared set, native and wasm against Lean; compile-fail suite |
 | M3 | Planted bugs caught at golden seeds and shrunk to at most 10 faults; 100,000 seeds per Raft configuration |
 | M4 | 50,000 Vein seeds; conformance on Vein seeds |
 | M5 | Browser test on golden links; benchmark document published; deployment after gates |

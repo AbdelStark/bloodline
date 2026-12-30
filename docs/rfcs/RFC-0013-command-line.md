@@ -32,8 +32,8 @@ bloodline shrink [CONFIG] --seed U64 [--max-runs N] [--out FILE] [--json]
 bloodline --version
 
 CONFIG:
-  --protocol raft|vein      default raft
-  --nodes N                 default 3 for raft, 1 for vein
+  --protocol raft|vein|echo default raft
+  --nodes N                 default 3 for raft and echo, 1 for vein
   --bug NAME                vote-amnesia | ack-before-fsync | issue-before-sync
   --profile NAME            calm | default | storm
   --set FIELD=VALUE         override one config field by its RFC-0006 name; repeatable

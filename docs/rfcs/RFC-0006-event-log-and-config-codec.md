@@ -33,7 +33,7 @@ All integers are little-endian.
 | Offset | Type | Field | Offset | Type | Field |
 |---|---|---|---|---|---|
 | 0 | u8 | `version` = 1 | 40 | u32 | `partition_asym_ppm` |
-| 1 | u8 | `protocol`: 1 Raft, 2 Vein | 44 | u32 | `crash_ppm` |
+| 1 | u8 | `protocol`: 1 Raft, 2 Vein, 3 Echo | 44 | u32 | `crash_ppm` |
 | 2 | u8 | `bug`, see below | 48 | u32 | `downtime_max_us` |
 | 3 | u8 | `nodes` | 52 | u32 | `clock_drift_ppm` |
 | 4 | u32 | `max_events` | 56 | u32 | `clock_jump_ppm` |
@@ -46,7 +46,7 @@ All integers are little-endian.
 | 32 | u32 | `reorder_window_us` | | | |
 | 36 | u32 | `partition_ppm` | | | |
 
-`bug` for Raft: 0 none, 1 `VoteAmnesia`, 2 `AckBeforeFsync`. For Vein: 0 none, 1 `IssueBeforeSync`.
+`bug` for Raft: 0 none, 1 `VoteAmnesia`, 2 `AckBeforeFsync`. For Vein: 0 none, 1 `IssueBeforeSync`. For Echo: 0 only. Echo is a conformance workload, defined in [RFC-0012](RFC-0012-conformance-and-change-isolation.md#echo-workload).
 
 Every combination of bounded field values encodes to different bytes, and `decode(encode(c)) == c`. `decode` fails with a typed error:
 
