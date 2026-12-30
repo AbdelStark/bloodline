@@ -14,6 +14,17 @@
 
 See [docs/spec/09-release-and-versioning.md](docs/spec/09-release-and-versioning.md#contribution-workflow) for versioning, deprecation, and release rules.
 
+## Branch protection and repository security
+
+The `main` branch is protected with the following GitHub settings:
+
+- **Required status checks** (`strict: true`, branch must be up to date before merge): `build-test (ubuntu-24.04)`, `build-test (macos-15)`, `docs`, and `gates` (expanded as later RFC-0016 jobs land).
+- **Enforce for administrators**: enabled (`enforce_admins: true`).
+- **Pull request approvals**: none while the repository has a single maintainer; required approvals will be enabled once a second maintainer joins.
+- **Force pushes and branch deletion**: disabled (`allow_force_pushes: false`, `allow_deletions: false`).
+- **Secret scanning and push protection**: enabled.
+- **Private vulnerability reporting**: enabled (see [SECURITY.md](SECURITY.md)).
+
 ## Change isolation
 
 Per [RFC-0012](docs/rfcs/RFC-0012-conformance-and-change-isolation.md#change-isolation), oracle paths (`spec/**`, `conformance/golden.tsv`, `conformance/seeds.tsv`, `conformance/fixtures/**`, `docs/rfcs/**`) and implementation paths (`core/**`, `examples/**`, `wasm/**`) must not be modified in the same pull request unless a maintainer applies the `spec-change` label and the pull request description states which RFC sentence changed. The `gates` CI job enforces this automatically via `conformance/isolation.mjs` on pull requests (including label updates).
