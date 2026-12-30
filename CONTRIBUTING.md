@@ -1,0 +1,44 @@
+# Contributing
+
+## Workflow
+
+1. Work from an issue. Each issue links to the RFC section it implements.
+2. Branch from `main`; keep one issue per pull request.
+3. Run local validation before opening a pull request:
+   - `blood check && blood lint && blood test`
+   - `node scripts/check-links.mjs`
+   - `node conformance/gates.mjs` (once present)
+   - `node conformance/compare.mjs` for engine changes (once present)
+4. A change in an accepted decision requires editing its RFC in a `spec-change` pull request. Replacing a decision requires a new RFC, with the old RFC marked `Superseded by RFC-NNNN`.
+5. All required checks must pass before merge.
+
+See [docs/spec/09-release-and-versioning.md](docs/spec/09-release-and-versioning.md#contribution-workflow) for versioning, deprecation, and release rules.
+
+## Change isolation
+
+Per [RFC-0012](docs/rfcs/RFC-0012-conformance-and-change-isolation.md#change-isolation), oracle paths (`spec/**`, `conformance/golden.tsv`, `conformance/seeds.tsv`, `conformance/fixtures/**`, `docs/rfcs/**`) and implementation paths (`core/**`, `examples/**`, `wasm/**`) must not be modified in the same pull request unless a maintainer applies the `spec-change` label and the pull request description states which RFC sentence changed.
+
+## Error handling rules
+
+Reviewers check every change against [docs/spec/04-error-model.md](docs/spec/04-error-model.md#rules):
+
+- **ERR-1.** `core/` has no I/O errors, because it performs no I/O.
+- **ERR-2.** Every error enum is closed, and callers match it in full. `_ => ..` arms on error types are allowed only to re-raise.
+- **ERR-3.** Messages name the field, value and allowed range, or the file and cause.
+- **ERR-4.** A trap means a bug in bloodline or in the protocol under test, never bad user input. Input reaches typed validation first.
+- **ERR-5.** Nothing is retried automatically except downloads in CI.
+- **ERR-6.** No component converts a violation into a pass. An aborted, partial or budget-limited result says so in its output.
+
+## Testing rules
+
+Reviewers check every change against [docs/spec/07-testing-strategy.md](docs/spec/07-testing-strategy.md#rules):
+
+- **TEST-1.** A test is deterministic. Random tests take fixed seeds, or print the seed they drew.
+- **TEST-2.** A test that expects the absence of a problem has a counterpart showing that it can detect the problem: a planted bug, a mutated input or a broken twin.
+- **TEST-3.** A campaign asserts that it reached the interesting states, not only that it found nothing.
+- **TEST-4.** A bug found by a campaign becomes a line in `conformance/seeds.tsv` or a unit test before it is fixed.
+- **TEST-5.** Expected values come from the RFC, from Lean or from a hand calculation, never from the code under test.
+
+## Licence
+
+All contributions are accepted under the [MIT License](LICENSE). Every third-party file keeps its notice.
