@@ -65,7 +65,7 @@ priv struct LogEntry { term: u32, id: u32, arg: u64 }
 
 ### Commands
 
-`arg` is the request argument drawn by the engine. Bit 0 chooses the operation: 0 write, 1 read. Bits 1 and 2 choose one of four keys. For a write, the value is `arg >> 3`. The state machine applies a request id at most once, so a request proposed by two leaders takes effect at its first log index only.
+`arg` is the request argument drawn by the engine. Bit 0 chooses the operation: 0 write, 1 read. Bits 1 and 2 choose one of four keys. For a write, the value is `arg >> 3`. No de-duplication is needed. The engine delivers each request once, at one instant, so only nodes that are leader at that instant can propose it. If there are two, with terms `t < u`, the later leader's log at that point does not contain the other's entry, and by log matching no log can hold both.
 
 ### Log records
 
@@ -94,7 +94,7 @@ First byte is the type, then little-endian fields:
 
 ### Behaviour
 
-The rules are those of the Raft paper, figure 2, with the following fixed choices. In every handler the order is: update memory, commit one `WalBatch` with all persistent changes, then send frames in ascending peer order.
+The rules are those of the Raft paper, figure 2, with the following fixed choices. Lean and Blood must agree on every operation, so an ambiguity found while writing the Lean handlers is resolved here first. In every handler the order is: update memory, commit one `WalBatch` with all persistent changes, then send frames in ascending peer order.
 
 1. **Boot.** Open the log, rebuild state, emit `EntryAppended` per entry, become follower, set `last_leader_contact = Some(0)`, arm the election timer. A restarted node therefore withholds votes for `T_MIN`, since it may have promised a lease before the crash.
 2. **Vote withholding.** If `last_leader_contact` is within `T_MIN` of now, or the node is a leader holding a valid lease, drop `RequestVote` without a reply and without adopting its term. This is required for lease safety.
@@ -106,6 +106,10 @@ The rules are those of the Raft paper, figure 2, with the following fixed choice
 8. **Lease.** Replies whose term differs from the current one are ignored, so an echoed `sent_at` always comes from this leadership and this incarnation's clock. Let `s` be the newest `sent_at` acknowledged by a majority, counting the leader's own clock as the newest. The lease expires at `s + LEASE`. `Lease.acquire` on the first majority, `Lease.renew` afterwards.
 9. **Reads.** A leader serves a read in the request event if its lease is valid and it has committed an entry of its own term. It emits `ReadServed{id, applied}`. Otherwise it ignores the request.
 10. **Requests at non-leaders** are ignored. The engine multicasts requests, and there are no retries.
+11. **Replication.** On election `next[p] = last_index + 1` (before the no-op) and `matched[p] = 0`. *Replicating to `p`* means sending one `AppendEntries` with up to `MAX_ENTRIES` entries starting at `next[p]`, possibly none. The leader replicates to every peer after winning, after appending a request, and on each heartbeat timer. On a successful reply, `matched[p] = max(matched[p], match_index)` and `next[p] = matched[p] + 1`. On a rejection, `next[p] = max(1, min(next[p] - 1, match_index + 1))`. After either, if `next[p] <= last_index`, it replicates to `p` once. `next` is never advanced before a reply.
+12. **Replies.** A lower-term `RequestVote` or `AppendEntries` is answered with the current term, `granted = 0` or `ok = 0`, and `match_index = 0`. A vote refused because of the log or an earlier vote is answered with `granted = 0`. A successful append returns `match_index = prev_index + count`. A follower sets `commit = max(commit, min(leader commit, match_index))` and emits `EntryCommitted` for each new index.
+13. **Timers.** The election timer is re-armed on granting a vote, on any `AppendEntries` of the current term, and when it fires. Winning cancels it and arms the heartbeat timer, which re-arms on firing. Stepping down cancels the heartbeat timer and arms the election timer.
+14. **Persistence.** A `HardState` record is written only if the term or vote changed. The batch order is `HardState`, `Truncate`, then `Append` in index order.
 
 ### Why the lease is safe
 
@@ -152,7 +156,7 @@ M3. The Lean version lands in M1 and defines the golden logs.
 
 - Unit tests per rule using scripted messages, including: a delayed shorter `AppendEntries` does not truncate; an entry from an earlier term on a majority is not committed until one of the current term is (paper, figure 8).
 - 3 and 5 nodes, `default` and `storm`: 10,000 seeds in pull requests, 100,000 nightly and before release, with no violation.
-- Vacuity checks over the seed set: at least one run each with a leader change after a crash, a truncation, a served read, a withheld vote, and a request committed at two indices.
+- Vacuity checks over the seed set: at least one run each with a leader change after a crash, a truncation, a served read, and a withheld vote.
 - Each bug mode is found within 10,000 seeds of 20,000 events on `default` (RISK below), and at a recorded golden seed.
 - Lease: at drift +100,000 and -100,000 ppm on opposite nodes, no `StaleRead`. With `LEASE` set to `2 * T_MIN` in a test-only build, `StaleRead` is found.
 

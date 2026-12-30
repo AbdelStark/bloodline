@@ -63,7 +63,7 @@ Rules for emitters:
 - **OBS-2.** A `Boot` record resets the monitor's view of that node's log.
 - **OBS-3.** Indices start at 1 and are contiguous. A gap is reported as `MalformedObservation`.
 - **OBS-4.** The first `EntryCommitted` for an index comes from a node that is currently leader. Followers may repeat it when they learn of the commit.
-- **OBS-5.** `RequestAcked` is emitted when the reply would be released to the client, and carries the index of the first log entry holding that request id.
+- **OBS-5.** `RequestAcked` is emitted when the reply would be released to the client, and carries the index of the log entry holding that request.
 
 ### Interface
 
@@ -80,7 +80,7 @@ pub service Monitor {
 pub layer Builtin(set: MonitorSet): Monitor { .. }
 ```
 
-A user adds a check with a wrapping layer, `layer Mine: Monitor needs { Monitor }`, that calls the inner monitor first. When a violation is returned, the engine appends a `Violation` record, finishes the current handler, and ends the run. The violation's event index is the index of the record that triggered it, one less than that of the `Violation` record.
+A user adds a check with a wrapping layer, `layer Mine: Monitor needs { Monitor }`, that calls the inner monitor first. When a violation is returned, the engine appends a `Violation` record at once, lets the current handler finish, and ends the run. The violation's event index is the index of the record that triggered it, one less than that of the `Violation` record.
 
 `MonitorSet` follows the protocol: Raft enables V1 to V6, Vein enables V7. `MalformedObservation` is always on.
 

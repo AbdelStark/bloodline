@@ -111,10 +111,10 @@ loop:
     if steps == max_events:     end(Budget)
     entry = pop; now = entry.time; steps += 1
     dispatch(entry.event)
-    if a monitor reported a violation: record it; end(Violation)
+    if a violation was recorded during dispatch: end(Violation)
 ```
 
-Monitors see each record as it is appended. The first violation wins, and no further protocol code runs once the current handler returns ([RFC-0007](RFC-0007-online-monitors.md)).
+Monitors see each record as it is appended. If one reports a violation, the `Violation` record is appended at once, directly after the record that caused it, and monitoring stops. The current handler runs to its end, including `crash(node)` if it is due, and may append more records. No other handler is called after it, not even for the remaining nodes of a `Request` ([RFC-0007](RFC-0007-online-monitors.md)).
 
 ### Dispatch
 
@@ -140,7 +140,7 @@ Epoch 0 has no partition, crash or jump, so a cluster can form.
 
 **`Timer`**: ignored without a record if the node is down or `gen` is stale. Otherwise record `Timer` and call `on_timer`.
 
-**`Request{id}`**: `arg = draw(RequestArg(id), 0)`. For each node in ascending order that is up, record `Request` and call `on_request(node, id, arg)`. Then `push(now + client_interval_us, Request{id+1})`. The client multicasts, so a run does not depend on client-side leader discovery. Protocols must treat repeated ids as one request.
+**`Request{id}`**: `arg = draw(RequestArg(id), 0)`. For each node in ascending order that is up, record `Request` and call `on_request(node, id, arg)`. Then `push(now + client_interval_us, Request{id+1})`. The client multicasts, so a run does not depend on client-side leader discovery. Each node sees each id at most once.
 
 After each protocol call, if the node is `dead` or the call failed with `Crash`, run `crash(node)`.
 

@@ -63,7 +63,7 @@ pub fn Frame.send(move f: Frame) needs { Net } fails { Crash }
 pub fn Frame.discard(move f: Frame)
 ```
 
-`commit` is `stage` followed by `sync`. Fields are `priv`, and Blood seals a linear struct literal to its own package and namespace (`privacy_violation`), so tokens cannot be forged.
+`stage` encodes all records of the batch into one buffer and issues one `Disk.write` at the end of the log. `commit` is `stage` followed by `sync`, so a batch costs one write and one fsync, whatever its size. An empty batch performs no operation. Fields are `priv`, and Blood seals a linear struct literal to its own package and namespace (`privacy_violation`), so tokens cannot be forged.
 
 ### Rules for protocol code
 
