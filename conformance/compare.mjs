@@ -1,0 +1,543 @@
+#!/usr/bin/env node
+// Cross-engine byte-for-byte conformance comparer (RFC-0012#comparison).
+// Compares binary event logs produced by Lean (`bloodline-spec`) and native Blood
+// (`bloodline replay`) across the shared seed set, reporting the exact 0-based event
+// index, differing field, 5 preceding decoded records, and both engines' records on
+// any divergence. A crashed engine is always a hard failure, never a skip.
+// Zero external dependencies; Node.js 24 built-ins only.
+
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  encodeSharedConfig,
+  formatGoldenTsv,
+  generateGolden,
+  parseGoldenTsv,
+  parseSeedsTsv,
+  runKey,
+  validateGoldenResults,
+  validateSeedMix,
+} from './check-golden.mjs';
+import { resolveBloodBin } from './compile_fail.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const LOG_HEADER_SIZE = 96;
+const LOG_RECORD_SIZE = 32;
+const FNV_OFFSET_BASIS = 14695981039346656037n;
+const FNV_PRIME = 1099511628211n;
+const U64_MASK = 0xffffffffffffffffn;
+
+const RECORD_KIND_NAMES = Object.freeze({
+  1: 'Epoch',
+  2: 'Boot',
+  3: 'Crash',
+  4: 'Send',
+  5: 'Blocked',
+  6: 'Deliver',
+  7: 'Discard',
+  8: 'Timer',
+  9: 'Request',
+  10: 'Write',
+  11: 'Fsync',
+  12: 'Fault',
+  13: 'Observe',
+  14: 'Violation',
+  15: 'DiskImage',
+  16: 'End',
+});
+
+const SUPPORTED_ENGINES = new Set(['lean', 'native']);
+const SUPPORTED_PROTOCOLS = new Set(['echo', 'raft', 'vein']);
+
+/**
+ * Compute RFC-0006 64-bit FNV-1a trace hash as 16 lowercase hex digits.
+ */
+export function fnv1a64Hex(buf) {
+  let h = FNV_OFFSET_BASIS;
+  for (let i = 0; i < buf.length; i++) {
+    h ^= BigInt(buf[i]);
+    h = (h * FNV_PRIME) & U64_MASK;
+  }
+  return h.toString(16).padStart(16, '0');
+}
+
+/**
+ * Map a byte offset inside the 96-byte RFC-0006 log header to its field name.
+ */
+export function headerFieldAtOffset(off) {
+  if (off < 4) return 'magic';
+  if (off < 6) return 'version';
+  if (off < 8) return 'flags';
+  if (off < 16) return 'seed';
+  return `config[${off - 16}]`;
+}
+
+/**
+ * Map a byte offset inside a 32-byte RFC-0006 log record to its field name.
+ */
+export function recordFieldAtOffset(rel) {
+  if (rel < 8) return 'time_us';
+  if (rel === 8) return 'kind';
+  if (rel === 9) return 'node';
+  if (rel === 10) return 'peer';
+  if (rel === 11) return 'tag';
+  if (rel < 16) return 'aux';
+  if (rel < 24) return 'a';
+  return 'b';
+}
+
+/**
+ * Decode a single 32-byte RFC-0006 record at 0-based `eventIndex`.
+ */
+export function decodeRecord(buf, eventIndex) {
+  const off = LOG_HEADER_SIZE + eventIndex * LOG_RECORD_SIZE;
+  if (off < LOG_HEADER_SIZE || off + LOG_RECORD_SIZE > buf.length) {
+    return null;
+  }
+  const timeUs = buf.readBigUInt64LE(off);
+  const kind = buf.readUInt8(off + 8);
+  const node = buf.readUInt8(off + 9);
+  const peer = buf.readUInt8(off + 10);
+  const tag = buf.readUInt8(off + 11);
+  const aux = buf.readUInt32LE(off + 12);
+  const a = buf.readBigUInt64LE(off + 16);
+  const b = buf.readBigUInt64LE(off + 24);
+  return {
+    index: eventIndex,
+    time_us: timeUs,
+    kind,
+    kindName: RECORD_KIND_NAMES[kind] ?? `Unknown(${kind})`,
+    node,
+    peer,
+    tag,
+    aux,
+    a,
+    b,
+  };
+}
+
+/**
+ * Format a decoded record as a concise single line for divergence reports.
+ */
+export function formatDecodedRecord(rec) {
+  if (!rec) return '<EOF / truncated>';
+  const idx = String(rec.index).padStart(6, ' ');
+  const secs = rec.time_us / 1000000n;
+  const frac = String(rec.time_us % 1000000n).padStart(6, '0');
+  const nodeStr = rec.node === 255 ? '--' : `n${rec.node}`;
+  const peerStr = rec.peer === 255 ? '--' : `n${rec.peer}`;
+  const kindStr = rec.kindName.padEnd(9, ' ');
+  return `${idx}  ${secs}.${frac}s  ${nodeStr}  ${kindStr}  peer=${peerStr} tag=${rec.tag} aux=${rec.aux} a=${rec.a} b=${rec.b}`;
+}
+
+/**
+ * Compare two binary event logs byte for byte.
+ * On divergence, returns exact byte offset, 0-based event index (or header field),
+ * differing field name, up to 5 preceding decoded records, and both decoded records.
+ */
+export function diffLogs(bufA, bufB, { contextCount = 5 } = {}) {
+  if (bufA.equals(bufB)) {
+    return { equal: true };
+  }
+
+  const minLen = Math.min(bufA.length, bufB.length);
+  let byteOffset = minLen;
+  for (let i = 0; i < minLen; i++) {
+    if (bufA[i] !== bufB[i]) {
+      byteOffset = i;
+      break;
+    }
+  }
+
+  if (byteOffset < LOG_HEADER_SIZE) {
+    return {
+      equal: false,
+      location: 'header',
+      byteOffset,
+      field: headerFieldAtOffset(byteOffset),
+      lenA: bufA.length,
+      lenB: bufB.length,
+      hashA: fnv1a64Hex(bufA),
+      hashB: fnv1a64Hex(bufB),
+    };
+  }
+
+  const relTotal = byteOffset - LOG_HEADER_SIZE;
+  const eventIndex = Math.floor(relTotal / LOG_RECORD_SIZE);
+  const relInRecord = relTotal % LOG_RECORD_SIZE;
+  const field = recordFieldAtOffset(relInRecord);
+
+  const startCtx = Math.max(0, eventIndex - contextCount);
+  const preceding = [];
+  for (let i = startCtx; i < eventIndex; i++) {
+    const rec = decodeRecord(bufA, i);
+    if (rec) preceding.push(rec);
+  }
+
+  const recA = decodeRecord(bufA, eventIndex);
+  const recB = decodeRecord(bufB, eventIndex);
+  const differingFields = [];
+  if (recA && recB) {
+    for (const f of ['time_us', 'kind', 'node', 'peer', 'tag', 'aux', 'a', 'b']) {
+      if (recA[f] !== recB[f]) differingFields.push(f);
+    }
+  } else {
+    differingFields.push(field);
+  }
+
+  return {
+    equal: false,
+    location: 'record',
+    byteOffset,
+    eventIndex,
+    field,
+    differingFields,
+    preceding,
+    recA,
+    recB,
+    lenA: bufA.length,
+    lenB: bufB.length,
+    hashA: fnv1a64Hex(bufA),
+    hashB: fnv1a64Hex(bufB),
+  };
+}
+
+/**
+ * Format a human-readable divergence report per RFC-0012#comparison.
+ */
+export function formatDivergenceReport(key, diff, { nameA = 'lean', nameB = 'native' } = {}) {
+  const lines = [];
+  if (diff.location === 'header') {
+    lines.push(
+      `DIVERGENCE [${key}] at header byte ${diff.byteOffset} (field: ${diff.field}): ` +
+        `${nameA} len=${diff.lenA} hash=${diff.hashA} vs ${nameB} len=${diff.lenB} hash=${diff.hashB}`,
+    );
+    return lines.join('\n');
+  }
+
+  lines.push(
+    `DIVERGENCE [${key}] at event_index=${diff.eventIndex} (field: ${diff.field}, byte=${diff.byteOffset}): ` +
+      `${nameA} len=${diff.lenA} hash=${diff.hashA} vs ${nameB} len=${diff.lenB} hash=${diff.hashB}`,
+  );
+  if (diff.preceding.length > 0) {
+    lines.push(`  preceding ${diff.preceding.length} record(s):`);
+    for (const rec of diff.preceding) {
+      lines.push(`    ${formatDecodedRecord(rec)}`);
+    }
+  }
+  lines.push(`  ${nameA.padEnd(6, ' ')}: ${formatDecodedRecord(diff.recA)}`);
+  lines.push(`  ${nameB.padEnd(6, ' ')}: ${formatDecodedRecord(diff.recB)}`);
+  return lines.join('\n');
+}
+
+/**
+ * Execute one engine (`lean` or `native`) for a single run and return its raw log Buffer.
+ * Any crash or unexpected exit code throws an Error (never skipped).
+ */
+export async function runEngineLog(engine, row, { specBin, nativeBin, tmpDir }) {
+  const configB64 = encodeSharedConfig(row);
+  const safeKey = `${row.profile}_${row.protocol}_${row.nodes}_${row.bug}_${row.seed}`;
+  const outFile = path.join(tmpDir, `${engine}_${safeKey}.log`);
+
+  if (engine === 'lean') {
+    try {
+      await execFileAsync(
+        specBin,
+        ['trace', '--seed', row.seed, '--config', configB64, '--out', outFile],
+        { maxBuffer: 16 * 1024 * 1024 },
+      );
+    } catch (err) {
+      const stderr = String(err.stderr ?? '').trim();
+      const code = err.code ?? err.signal ?? 'unknown';
+      throw new Error(`lean engine crashed (exit ${code}): ${stderr || err.message}`);
+    }
+  } else if (engine === 'native') {
+    let okExit = false;
+    try {
+      await execFileAsync(
+        nativeBin,
+        ['replay', '--chaos', configB64, '--seed', row.seed, '--log', outFile],
+        { maxBuffer: 16 * 1024 * 1024 },
+      );
+      okExit = true;
+    } catch (err) {
+      // RFC-0013: exit 10 means a violation was found and the log was written cleanly.
+      if (err.code === 10) {
+        okExit = true;
+      } else {
+        const stderr = String(err.stderr ?? '').trim();
+        const code = err.code ?? err.signal ?? 'unknown';
+        throw new Error(`native engine crashed (exit ${code}): ${stderr || err.message}`);
+      }
+    }
+    if (!okExit) {
+      throw new Error('native engine did not complete normally');
+    }
+  } else {
+    throw new Error(`unsupported engine '${engine}'`);
+  }
+
+  if (!fs.existsSync(outFile)) {
+    throw new Error(`${engine} engine exited cleanly but did not write log file '${outFile}'`);
+  }
+  const bytes = fs.readFileSync(outFile);
+  fs.rmSync(outFile, { force: true });
+  return bytes;
+}
+
+/**
+ * Compare a set of runs across `engines` (and optionally against `goldenMap`).
+ * Engine crashes are always recorded as hard failures, never skipped.
+ */
+export async function compareRuns(
+  runs,
+  {
+    engines = ['lean', 'native'],
+    runEngineFn,
+    goldenMap = null,
+    jobs = 1,
+  },
+) {
+  const failures = [];
+  let passed = 0;
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= runs.length) return;
+      const row = runs[idx];
+      const key = runKey(row);
+
+      const logs = new Map();
+      let crashed = false;
+
+      for (const eng of engines) {
+        try {
+          const buf = await runEngineFn(eng, row);
+          if (!Buffer.isBuffer(buf) || buf.length < LOG_HEADER_SIZE) {
+            throw new Error(
+              `${eng} engine produced truncated log (${buf ? buf.length : 0} bytes < ${LOG_HEADER_SIZE})`,
+            );
+          }
+          logs.set(eng, buf);
+        } catch (err) {
+          crashed = true;
+          failures.push({
+            key,
+            kind: 'crash',
+            engine: eng,
+            message: `CRASH [${key}] (${eng}): ${err.message}`,
+          });
+        }
+      }
+
+      if (crashed) continue;
+
+      const baseEngine = engines[0];
+      const baseLog = logs.get(baseEngine);
+      let runFailed = false;
+
+      for (let e = 1; e < engines.length; e++) {
+        const otherEngine = engines[e];
+        const otherLog = logs.get(otherEngine);
+        const diff = diffLogs(baseLog, otherLog);
+        if (!diff.equal) {
+          runFailed = true;
+          failures.push({
+            key,
+            kind: 'divergence',
+            diff,
+            message: formatDivergenceReport(key, diff, { nameA: baseEngine, nameB: otherEngine }),
+          });
+        }
+      }
+
+      if (!runFailed && goldenMap && goldenMap.has(key)) {
+        const expectedHash = goldenMap.get(key).traceHash;
+        const actualHash = fnv1a64Hex(baseLog);
+        if (actualHash !== expectedHash) {
+          runFailed = true;
+          failures.push({
+            key,
+            kind: 'golden_mismatch',
+            message: `GOLDEN MISMATCH [${key}]: ${baseEngine} hash ${actualHash} != golden.tsv ${expectedHash}`,
+          });
+        }
+      }
+
+      if (!runFailed) {
+        passed++;
+      }
+    }
+  }
+
+  const workerCount = Math.max(1, Math.min(jobs, runs.length));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  return {
+    total: runs.length,
+    passed,
+    failures,
+  };
+}
+
+export function parseCliArgs(argv) {
+  const opts = {
+    engines: ['lean', 'native'],
+    set: 'shared',
+    protocol: null,
+    update: false,
+    jobs: Math.max(1, Math.min(8, os.cpus().length)),
+    specBin: null,
+    nativeBin: null,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--engines') {
+      const raw = argv[++i] ?? '';
+      const list = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      if (list.length === 0) {
+        throw new Error('--engines requires a non-empty comma-separated list (lean, native)');
+      }
+      for (const eng of list) {
+        if (!SUPPORTED_ENGINES.has(eng)) {
+          throw new Error(`unsupported engine '${eng}' (expected: lean, native)`);
+        }
+      }
+      opts.engines = list;
+    } else if (arg === '--set') {
+      const val = argv[++i] ?? '';
+      if (val !== 'shared') {
+        throw new Error(`unsupported seed set '${val}' (expected: shared)`);
+      }
+      opts.set = val;
+    } else if (arg === '--protocol') {
+      const val = argv[++i] ?? '';
+      if (!SUPPORTED_PROTOCOLS.has(val)) {
+        throw new Error(`unsupported protocol '${val}' (expected: echo, raft, vein)`);
+      }
+      opts.protocol = val;
+    } else if (arg === '--update') {
+      opts.update = true;
+    } else if (arg === '--jobs') {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error('--jobs requires a positive integer');
+      }
+      opts.jobs = n;
+    } else if (arg === '--spec-bin') {
+      opts.specBin = path.resolve(argv[++i] ?? '');
+    } else if (arg === '--native-bin') {
+      opts.nativeBin = path.resolve(argv[++i] ?? '');
+    } else {
+      throw new Error(`unknown argument '${arg}'`);
+    }
+  }
+
+  return opts;
+}
+
+async function main() {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  let opts;
+  try {
+    opts = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`error: ${err.message}`);
+    process.exit(2);
+  }
+
+  const seedsPath = path.join(repoRoot, 'conformance/seeds.tsv');
+  const goldenPath = path.join(repoRoot, 'conformance/golden.tsv');
+  const specBin = opts.specBin ?? path.join(repoRoot, 'spec/.lake/build/bin/bloodline-spec');
+
+  const allSeeds = parseSeedsTsv(fs.readFileSync(seedsPath, 'utf8'));
+
+  if (opts.update) {
+    if (!fs.existsSync(specBin)) {
+      console.error(`error: Lean spec binary not found at ${specBin} (run 'cd spec && lake build')`);
+      process.exit(1);
+    }
+    validateSeedMix(allSeeds);
+    const regenerated = await generateGolden(allSeeds, { specBin, jobs: opts.jobs });
+    validateGoldenResults(allSeeds, regenerated);
+    const formatted = formatGoldenTsv(regenerated);
+    const tmpGolden = `${goldenPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpGolden, formatted, 'utf8');
+    fs.renameSync(tmpGolden, goldenPath);
+    console.log(`ok: updated conformance/golden.tsv (${regenerated.length} runs from Lean)`);
+    return;
+  }
+
+  const goldenRows = fs.existsSync(goldenPath)
+    ? parseGoldenTsv(fs.readFileSync(goldenPath, 'utf8'))
+    : [];
+  const goldenMap = new Map(goldenRows.map((r) => [runKey(r), r]));
+
+  const runs = opts.protocol
+    ? allSeeds.filter((r) => r.protocol === opts.protocol)
+    : allSeeds;
+
+  if (runs.length === 0) {
+    console.error(`error: no runs selected (protocol=${opts.protocol ?? 'all'})`);
+    process.exit(2);
+  }
+
+  if (opts.engines.includes('lean') && !fs.existsSync(specBin)) {
+    console.error(`error: Lean spec binary not found at ${specBin} (run 'cd spec && lake build')`);
+    process.exit(1);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodline-compare-'));
+  let nativeBin = opts.nativeBin;
+
+  try {
+    if (opts.engines.includes('native') && !nativeBin) {
+      const bloodBin = resolveBloodBin();
+      nativeBin = path.join(tmpDir, 'bloodline-native');
+      await execFileAsync(bloodBin, ['build', 'bloodline_cli.main', '-o', nativeBin], {
+        cwd: repoRoot,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    }
+
+    const startMs = Date.now();
+    const summary = await compareRuns(runs, {
+      engines: opts.engines,
+      goldenMap,
+      jobs: opts.jobs,
+      runEngineFn: (eng, row) => runEngineLog(eng, row, { specBin, nativeBin, tmpDir }),
+    });
+    const elapsedMs = Date.now() - startMs;
+
+    if (summary.failures.length > 0) {
+      for (const f of summary.failures) {
+        console.error(f.message);
+      }
+      console.error(
+        `FAIL: ${summary.failures.length} failure(s) out of ${summary.total} run(s) (${opts.engines.join(', ')}) in ${elapsedMs}ms`,
+      );
+      process.exit(1);
+    }
+
+    console.log(
+      `ok: ${summary.passed}/${summary.total} run(s) matched byte for byte (${opts.engines.join(', ')}, protocol=${opts.protocol ?? 'all'}) in ${elapsedMs}ms`,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`error: ${err.message}`);
+    process.exit(1);
+  });
+}

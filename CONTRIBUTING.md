@@ -9,7 +9,7 @@
    - `node scripts/check-links.mjs`
    - `node conformance/gates.mjs`
    - `node conformance/compile_fail.mjs`
-   - `node conformance/compare.mjs` for engine changes (once present)
+   - `node conformance/compare.mjs --engines lean,native --set shared --protocol echo` for engine changes (`--update` regenerates `conformance/golden.tsv` from Lean in `spec-change` PRs)
 4. A change in an accepted decision requires editing its RFC in a `spec-change` pull request. Replacing a decision requires a new RFC, with the old RFC marked `Superseded by RFC-NNNN`.
 5. All required checks must pass before merge.
 
