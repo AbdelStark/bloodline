@@ -1,0 +1,354 @@
+namespace bloodline_live
+
+@derive(Copy, Eq, Show)
+priv struct RecordedEntry {
+    term: u32,
+    index: u64,
+    digest: u64,
+}
+
+priv struct ProbeLog {
+    leaders: u64,
+    acked_ids: Vec<u32>,
+    committed: Vec<RecordedEntry>,
+    appended: Vec<RecordedEntry>,
+}
+
+priv layer RecordingProbe(
+    log: std.sync.Shared<std.sync.Mutex<ProbeLog>>,
+): bloodline.Probe {
+    fn emit(o: bloodline.Observation) {
+        std.sync.Shared.with_mutex<ProbeLog, ()>(log) { mut l =>
+            match o {
+                .LeaderElected { term: _ } => {
+                    l.leaders += 1u64
+                },
+                .RequestAcked { id, index: _ } => {
+                    l.acked_ids.push(id)
+                },
+                .EntryCommitted { term, index, digest } => {
+                    // Deduplicate by index so committed holds the cluster's committed log once.
+                    let seen = false
+                    let i: u64 = 0u64
+                    while i < l.committed.len() {
+                        if l.committed[i].index == index {
+                            assert l.committed[i].term == term
+                            assert l.committed[i].digest == digest
+                            seen = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    if !seen {
+                        l.committed.push(RecordedEntry { term, index, digest })
+                    }
+                },
+                .EntryAppended { term, index, digest } => {
+                    l.appended.push(RecordedEntry { term, index, digest })
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn cleanup_dir(dir: str, node_count: u8) needs { std.sys.Fs } {
+    let n: u8 = 0u8
+    while n < node_count {
+        let f: u8 = 0u8
+        while f < 4u8 {
+            let _ = try std.sys.Fs.remove(disk_file_path(dir, n, f))
+            f += 1u8
+        }
+        n += 1u8
+    }
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+test "live loopback adapters commit 100 Raft requests and recover identical log after restart" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let unique = std.sys.Clock.now()
+        let dir = "/tmp/bloodline_live_smoke_${unique}"
+        defer cleanup_dir(dir, 3u8)
+
+        let host = match try LiveHost.new(3u8, dir) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer LiveHost.dispose(move host)
+        let probe_log = std.sync.Shared.new(std.sync.Mutex.new(ProbeLog {
+            leaders: 0u64,
+            acked_ids: Vec.new<u32>(),
+            committed: Vec.new<RecordedEntry>(),
+            appended: Vec.new<RecordedEntry>(),
+        }))
+        defer std.sync.Shared.release_mutex<ProbeLog>(move probe_log)
+
+        // Phase 1: Boot 3 unmodified Raft nodes, elect a leader, and commit 100 write requests.
+        provide {
+            LoopbackNet(host),
+            RealDisk(host),
+            RealClock(host),
+            RealRng(),
+            RecordingProbe(probe_log),
+            bloodline_examples.Raft(3u8, bloodline_examples.RaftBug.None),
+        } {
+            match try LiveHost.boot_all(host) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+
+            // Wait for initial leader election.
+            let election_steps: u64 = 0u64
+            while election_steps < 200u64 {
+                let elected = std.sync.Shared.with_mutex<ProbeLog, bool>(probe_log) { l => l.leaders > 0u64 }
+                if elected {
+                    break
+                }
+                match try LiveHost.step(host) {
+                    .Ok(did) => assert did,
+                    .Err(_) => {
+                        assert false
+                        return
+                    },
+                }
+                election_steps += 1u64
+            }
+            let elected = std.sync.Shared.with_mutex<ProbeLog, bool>(probe_log) { l => l.leaders > 0u64 }
+            assert elected
+
+            // Drain post-election no-op replication.
+            match try LiveHost.drain_network(host) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+
+            // Submit 100 write requests and drain network after each so every request commits.
+            let req_id: u32 = 1u32
+            while req_id <= 100u32 {
+                let key = (req_id % 4u32).to_u64()
+                let val = (req_id * 17u32).to_u64()
+                let arg = (val << 3u64) | (key << 1u64)
+                match try LiveHost.send_request(host, req_id, arg) {
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        assert false
+                        return
+                    },
+                }
+                match try LiveHost.drain_network(host) {
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        assert false
+                        return
+                    },
+                }
+                req_id += 1u32
+            }
+
+            // Deliver one more round so followers also learn the final commit index.
+            let _ = try LiveHost.drain_network(host)
+
+            LiveHost.shutdown_all(host)
+        }
+
+        let phase1 = std.sync.Shared.with_mutex<ProbeLog, (u64, Vec<RecordedEntry>)>(probe_log) { l =>
+            let copy = Vec.new<RecordedEntry>()
+            let i: u64 = 0u64
+            while i < l.committed.len() {
+                copy.push(l.committed[i])
+                i += 1u64
+            }
+            (l.acked_ids.len(), copy)
+        }
+        assert phase1.0 == 100u64
+        // At least 101 committed entries (leader no-op + 100 client writes).
+        assert phase1.1.len() >= 101u64
+
+        // Phase 2: Restart all 3 nodes from the SAME durable disk directory with a fresh Raft instance.
+        let restart_log = std.sync.Shared.new(std.sync.Mutex.new(ProbeLog {
+            leaders: 0u64,
+            acked_ids: Vec.new<u32>(),
+            committed: Vec.new<RecordedEntry>(),
+            appended: Vec.new<RecordedEntry>(),
+        }))
+        defer std.sync.Shared.release_mutex<ProbeLog>(move restart_log)
+
+        provide {
+            LoopbackNet(host),
+            RealDisk(host),
+            RealClock(host),
+            RealRng(),
+            RecordingProbe(restart_log),
+            bloodline_examples.Raft(3u8, bloodline_examples.RaftBug.None),
+        } {
+            match try LiveHost.boot_all(host) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            LiveHost.shutdown_all(host)
+        }
+
+        // Verify all 3 restarted nodes recovered the exact committed log (3 * committed.len() EntryAppended records).
+        let recovered = std.sync.Shared.with_mutex<ProbeLog, Vec<RecordedEntry>>(restart_log) { l =>
+            let copy = Vec.new<RecordedEntry>()
+            let i: u64 = 0u64
+            while i < l.appended.len() {
+                copy.push(l.appended[i])
+                i += 1u64
+            }
+            copy
+        }
+        let expected_len = phase1.1.len()
+        assert recovered.len() == expected_len * 3u64
+
+        // Check every node's recovered slice matches phase 1's committed log entry for entry.
+        let node_i: u64 = 0u64
+        while node_i < 3u64 {
+            let entry_i: u64 = 0u64
+            while entry_i < expected_len {
+                let got = recovered[node_i * expected_len + entry_i]
+                let exp = phase1.1[entry_i]
+                assert got == exp
+                entry_i += 1u64
+            }
+            node_i += 1u64
+        }
+    }
+}
+
+test "DiscardProbe and live layers run unmodified Raft and persist durable WAL files" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let unique = std.sys.Clock.now() + 1u64
+        let dir = "/tmp/bloodline_live_discard_${unique}"
+        defer cleanup_dir(dir, 3u8)
+
+        let host = match try LiveHost.new(3u8, dir) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer LiveHost.dispose(move host)
+
+        provide {
+            LoopbackNet(host),
+            RealDisk(host),
+            RealClock(host),
+            RealRng(),
+            DiscardProbe(),
+            bloodline_examples.Raft(3u8, bloodline_examples.RaftBug.None),
+        } {
+            match try LiveHost.boot_all(host) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    assert false
+                    return
+                },
+            }
+            let s: u64 = 0u64
+            while s < 30u64 {
+                match try LiveHost.step(host) {
+                    .Ok(did) => assert did,
+                    .Err(_) => {
+                        assert false
+                        return
+                    },
+                }
+                s += 1u64
+            }
+            LiveHost.shutdown_all(host)
+        }
+
+        // At least one node persisted its WAL file (file 0) durably on disk.
+        let persisted_nodes: u64 = 0u64
+        let n: u8 = 0u8
+        while n < 3u8 {
+            let p = disk_file_path(dir, n, 0u8)
+            match try std.sys.Fs.exists(p) {
+                .Ok(true) => persisted_nodes += 1u64,
+                _ => {},
+            }
+            n += 1u8
+        }
+        assert persisted_nodes >= 1u64
+    }
+}
+
+test "RealDisk reports host I/O errors with file path and OS cause" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let unique = std.sys.Clock.now() + 2u64
+        let blocker = "/tmp/bloodline_live_not_a_dir_${unique}"
+        let dummy: [u8; 1] = [1u8]
+        match try std.sys.Fs.write_durable(blocker, dummy, std.os.SyncMode.Stable) {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try std.sys.Fs.remove(blocker)
+        }
+
+        // 1. LiveHost.new reports path + cause when directory creation fails.
+        let bad_dir = "${blocker}/nested"
+        match try LiveHost.new(3u8, bad_dir) {
+            .Ok(h) => {
+                LiveHost.dispose(move h)
+                assert false
+            },
+            .Err(err) => {
+                assert err.path == bad_dir
+                assert err.cause.len() > 0u64
+                let msg = LiveIoError.format(err)
+                assert msg.len() > bad_dir.len()
+            },
+        }
+
+        // 2. RealDisk.fsync reports the exact file path + cause when the directory disappears mid-run.
+        let dir = "/tmp/bloodline_live_ioerr_${unique}"
+        let host = match try LiveHost.new(1u8, dir) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer LiveHost.dispose(move host)
+        // Remove the directory so RealDisk.fsync cannot create the durable file.
+        let _ = try std.sys.Fs.remove(dir)
+
+        provide { RealDisk(host) } {
+            let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+            match try bloodline.Disk.write(bloodline.FileId(0u8), 0u64, payload) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+            match try bloodline.Disk.fsync(bloodline.FileId(0u8)) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+        }
+        match LiveHost.peek_error(host) {
+            .Some(err) => {
+                assert err.path == disk_file_path(dir, 0u8, 0u8)
+                assert err.cause.len() > 0u64
+            },
+            .None => assert false,
+        }
+    }
+}
