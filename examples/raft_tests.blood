@@ -413,3 +413,132 @@ test "Raft elections under storm crashes preserve persist-before-send and zero v
     assert total_crashes > 0u64
     assert total_elections > 0u64
 }
+
+test "delayed shorter AppendEntries does not truncate follower log" {
+    let log = Vec.new<RaftEntry>()
+    log.push(RaftEntry { term: 1u32, id: 1u32, arg: 10u64 })
+    log.push(RaftEntry { term: 1u32, id: 2u32, arg: 20u64 })
+    log.push(RaftEntry { term: 2u32, id: 3u32, arg: 30u64 })
+
+    // Delayed shorter AppendEntries carrying only entry 1 (matching term 1) must NOT truncate entries 2..3.
+    let delayed = Vec.new<RaftEntry>()
+    delayed.push(RaftEntry { term: 1u32, id: 1u32, arg: 10u64 })
+
+    provide { bloodline.Sim, bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        let batch = bloodline.WalBatch.begin()
+        let did_wal = merge_entries(mut log, 0u64, delayed, mut batch)
+        bloodline.WalBatch.discard(move batch)
+        assert !did_wal
+    }
+    assert log.len() == 3u64
+    assert log[2] == RaftEntry { term: 2u32, id: 3u32, arg: 30u64 }
+
+    // Conflicting entry at index 2 (term 3 != term 1) MUST truncate 2..3 and append the new entry.
+    let conflict = Vec.new<RaftEntry>()
+    conflict.push(RaftEntry { term: 3u32, id: 9u32, arg: 90u64 })
+    provide { bloodline.Sim, bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        let batch = bloodline.WalBatch.begin()
+        let did_wal = merge_entries(mut log, 1u64, conflict, mut batch)
+        bloodline.WalBatch.discard(move batch)
+        assert did_wal
+    }
+    assert log.len() == 2u64
+    assert log[0] == RaftEntry { term: 1u32, id: 1u32, arg: 10u64 }
+    assert log[1] == RaftEntry { term: 3u32, id: 9u32, arg: 90u64 }
+}
+
+priv layer Figure8Probe(): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    fn boot(_node: bloodline.NodeId) fails { bloodline.Crash } {
+        let rec = bloodline.Wal.open(0u8)?
+        let log = Vec.new<RaftEntry>()
+        log.push(RaftEntry { term: 1u32, id: 1u32, arg: 10u64 }) // index 1 from old term 1
+        let rn = RaftNode.from_recovered(rec.wal, RaftPersistent {
+            term: 2u32,
+            voted_for: Option.Some(0u8),
+            log,
+        })
+        rn.role = RaftRole.Leader
+        // Replicated on majority (node 0 + node 1 = 2/3), but entry 1 is from term 1 != current term 2!
+        rn.matched[1] = 1u64
+        assert compute_new_commit(rn, 0u8, 3u8) == 0u64
+
+        // Now leader appends a current-term (term 2) entry at index 2 and replicates to node 1 -> commit jumps to 2!
+        rn.log.push(RaftEntry { term: 2u32, id: 2u32, arg: 20u64 })
+        rn.matched[1] = 2u64
+        assert compute_new_commit(rn, 0u8, 3u8) == 2u64
+
+        RaftNode.dispose(move rn)
+    }
+
+    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+    fn on_timer(_node: bloodline.NodeId, _timer_id: bloodline.TimerId) fails { bloodline.Crash } {}
+    fn on_request(_node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {}
+    fn on_crash(_node: bloodline.NodeId) {}
+}
+
+test "Raft Figure 8: earlier-term entry on majority is not committed until current-term entry replicates" {
+    let cfg = bloodline.Config.profile(.Echo, .Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 5u32
+    let res = provide { bloodline.Sim, Figure8Probe(), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, false)
+    }
+    assert res.violation is .None
+}
+
+test "Raft 3-node replication, >16 entry catch-up, commit, and RequestAcked under default chaos" {
+    // 1. Calm 3-node cluster commits > 25 client writes (exceeding MAX_ENTRIES=16) and acks them cleanly.
+    let cfg_calm = bloodline.Config.profile(.Raft, .Calm)
+    cfg_calm.nodes = 3u8
+    cfg_calm.client_interval_us = 10_000u32
+    cfg_calm.max_events = 1_200u32
+
+    let res_calm = provide { bloodline.Sim, Raft(cfg_calm.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg_calm, 1u64, bloodline.FaultFilter.All, true)
+    }
+    assert res_calm.violation is .None
+    let dec = match try bloodline.decode_log(res_calm.log) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let commits: u64 = 0u64
+    let acks: u64 = 0u64
+    let max_commit_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dec.records.len() {
+        let r = dec.records[i]
+        if r.kind == bloodline.RecordKind.Observe && r.tag == 5u8 {
+            commits += 1u64
+            if r.a > max_commit_idx {
+                max_commit_idx = r.a
+            }
+        } else if r.kind == bloodline.RecordKind.Observe && r.tag == 6u8 {
+            acks += 1u64
+        }
+        i += 1u64
+    }
+    // Committed beyond MAX_ENTRIES (16) and acknowledged writes with zero safety violations.
+    assert max_commit_idx > RAFT_MAX_ENTRIES
+    assert commits > 20u64
+    assert acks > 5u64
+
+    // 2. Default chaos (drops, partitions, crashes, disk loss/tears) across 10 seeds -> 0 violations.
+    let cfg_def = bloodline.Config.profile(.Raft, .Default)
+    cfg_def.nodes = 3u8
+    cfg_def.max_events = 1_500u32
+    for seed in 1u64..11u64 {
+        let res = provide { bloodline.Sim, Raft(cfg_def.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(cfg_def, seed, bloodline.FaultFilter.All, false)
+        }
+        assert res.violation is .None
+    }
+}
