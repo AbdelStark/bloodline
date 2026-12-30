@@ -282,7 +282,15 @@ pub fn parse_run_args(args: [str]) -> RunOptions fails { CliError } {
 priv fn run_violation_location(log_bytes: [u8]) -> (u64, u64) {
     let records = match try bloodline.decode_log(log_bytes) {
         .Ok(ev_log) => ev_log.records,
-        .Err(_) => return (0u64, 0u64),
+        .Err(err) => match err {
+            .Length { got: _ }
+            | .BadMagic
+            | .BadVersion { got: _ }
+            | .BadFlags { got: _ }
+            | .BadConfig { err: _ }
+            | .UnknownKind { index: _, got: _ }
+            | .MissingEnd => return (0u64, 0u64),
+        },
     }
     let i: u64 = 0u64
     while i < records.len() {
@@ -299,11 +307,18 @@ priv fn run_violation_location(log_bytes: [u8]) -> (u64, u64) {
 priv fn execute_seed_from_bytes(cfg_bytes: [u8; 80], seed: u64) -> SeedOutcome {
     let cfg = match try bloodline.Config.decode(cfg_bytes) {
         .Ok(c) => c,
-        .Err(_) => bloodline.Config.profile(.Echo, .Calm),
+        .Err(err) => match err {
+            .Length { got: _ }
+            | .Version { got: _ }
+            | .UnknownProtocol { got: _ }
+            | .UnknownBug { protocol: _, got: _ }
+            | .OutOfRange { offset: _, value: _ } => bloodline.Config.profile(.Echo, .Calm),
+        },
     }
     let res = match try bloodline_examples.run_protocol(cfg, seed, bloodline.FaultFilter.All, false) {
         .Ok(r) => r,
-        .Err(_) => return SeedOutcome {
+        .Err(err) => match err {
+            .NotAvailable { protocol: _ } => return SeedOutcome {
             seed,
             steps: 0u64,
             records: 0u64,
@@ -317,6 +332,7 @@ priv fn execute_seed_from_bytes(cfg_bytes: [u8; 80], seed: u64) -> SeedOutcome {
             viol_event_index: 0u64,
             viol_time_us: 0u64,
             faults: FaultCounts.zero(),
+            },
         },
     }
 
@@ -341,7 +357,9 @@ priv fn execute_seed_from_bytes(cfg_bytes: [u8; 80], seed: u64) -> SeedOutcome {
             // Re-run only this failing seed with `keep_log = true` to get exact event_index & time_us.
             let (ev_idx, t_us) = match try bloodline_examples.run_protocol(cfg, seed, bloodline.FaultFilter.All, true) {
                 .Ok(r_log) => run_violation_location(r_log.log),
-                .Err(_) => (0u64, res.virtual_us),
+                .Err(err) => match err {
+                    .NotAvailable { protocol: _ } => (0u64, res.virtual_us),
+                },
             }
             SeedOutcome {
                 seed,
