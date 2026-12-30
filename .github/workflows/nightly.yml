@@ -9,10 +9,14 @@ on:
         description: 'Seeds per Raft configuration (default: 100000)'
         required: false
         default: '100000'
-      conformance_runs:
-        description: 'Random differential conformance runs per protocol (default: 10000, 20000 total)'
+      vein_seeds:
+        description: 'Vein campaign seeds (default: 50000)'
         required: false
-        default: '10000'
+        default: '50000'
+      conformance_runs:
+        description: 'Random differential conformance runs per protocol (default: 7000, 21000 total)'
+        required: false
+        default: '7000'
 
 permissions:
   contents: read
@@ -57,6 +61,41 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  vein-nightly:
+    name: vein-nightly
+    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Build release bloodline CLI
+        run: blood build --release bloodline_cli.main -o /tmp/bloodline-release
+
+      - name: Run 50,000-seed Vein safety campaign, recovery vacuity checks, and planted-bug shrinking
+        env:
+          VEIN_SEEDS: ${{ inputs.vein_seeds || '50000' }}
+        run: node conformance/campaign.mjs --protocol vein --bin /tmp/bloodline-release --seeds "$VEIN_SEEDS" --workers 4 --vacuity-seeds 2500 --vein-min-recoveries 1000 --failure-dir /tmp/nightly-vein-failures
+
+      - name: Upload nightly Vein failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-vein-failures
+          path: /tmp/nightly-vein-failures
+          retention-days: 14
+          if-no-files-found: ignore
+
   conformance-nightly:
     name: conformance-nightly
     timeout-minutes: 180
@@ -96,15 +135,20 @@ jobs:
       - name: Build freestanding wasm32 module
         run: blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/bloodline.wasm
 
-      - name: Run 10,000 random differential Echo conformance runs
+      - name: Run random differential Echo conformance runs
         env:
-          CONF_RUNS: ${{ inputs.conformance_runs || '10000' }}
+          CONF_RUNS: ${{ inputs.conformance_runs || '7000' }}
         run: node conformance/compare.mjs --engines lean,native,wasm --protocol echo --random "$CONF_RUNS" --seed 1 --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --failure-dir /tmp/nightly-conformance-failures --jobs 4
 
-      - name: Run 10,000 random differential Raft conformance runs
+      - name: Run random differential Raft conformance runs
         env:
-          CONF_RUNS: ${{ inputs.conformance_runs || '10000' }}
+          CONF_RUNS: ${{ inputs.conformance_runs || '7000' }}
         run: node conformance/compare.mjs --engines lean,native,wasm --protocol raft --random "$CONF_RUNS" --seed 1 --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --failure-dir /tmp/nightly-conformance-failures --jobs 4
+
+      - name: Run random differential Vein conformance runs
+        env:
+          CONF_RUNS: ${{ inputs.conformance_runs || '7000' }}
+        run: node conformance/compare.mjs --engines lean,native,wasm --protocol vein --random "$CONF_RUNS" --seed 1 --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --failure-dir /tmp/nightly-conformance-failures --jobs 4
 
       - name: Upload nightly conformance failure artifacts
         if: failure()
@@ -119,6 +163,7 @@ jobs:
     name: report-failure
     needs:
       - raft-nightly
+      - vein-nightly
       - conformance-nightly
     if: failure()
     timeout-minutes: 5
@@ -133,6 +178,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           COMMIT_SHA: ${{ github.sha }}
           RAFT_RESULT: ${{ needs.raft-nightly.result }}
+          VEIN_RESULT: ${{ needs.vein-nightly.result }}
           CONF_RESULT: ${{ needs.conformance-nightly.result }}
         run: |
           BODY=$(cat <<EOF
@@ -140,12 +186,14 @@ jobs:
 
           - Run: ${RUN_URL}
           - \`raft-nightly\`: ${RAFT_RESULT}
+          - \`vein-nightly\`: ${VEIN_RESULT}
           - \`conformance-nightly\`: ${CONF_RESULT}
 
           Reproduce locally:
           \`\`\`sh
           blood build --release bloodline_cli.main -o /tmp/bloodline-release
           node conformance/campaign.mjs --bin /tmp/bloodline-release --seeds 100000 --workers 4
+          node conformance/campaign.mjs --protocol vein --bin /tmp/bloodline-release --seeds 50000 --workers 4 --vacuity-seeds 2500 --vein-min-recoveries 1000
           \`\`\`
           EOF
           )
