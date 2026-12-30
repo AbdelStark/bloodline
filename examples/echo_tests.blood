@@ -1,0 +1,86 @@
+namespace bloodline_examples
+
+test "Echo fault-free run produces every record kind Echo can emit" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 300u32
+
+    let res = run_protocol(cfg, 1u64, bloodline.FaultFilter.All, true)?
+    assert res.end == bloodline.EndReason.Budget
+    assert res.violation is .None
+    assert res.steps == 300u64
+
+    match try bloodline.decode_log(res.log) {
+        .Ok(dec) => {
+            let has_epoch = false
+            let has_boot = false
+            let has_req = false
+            let has_send = false
+            let has_deliver = false
+            let has_timer = false
+            let has_write = false
+            let has_fsync = false
+            let has_disk_img = false
+            let has_end = false
+            for r in dec.records {
+                if r.kind == bloodline.RecordKind.Epoch { has_epoch = true }
+                if r.kind == bloodline.RecordKind.Boot { has_boot = true }
+                if r.kind == bloodline.RecordKind.Request { has_req = true }
+                if r.kind == bloodline.RecordKind.Send { has_send = true }
+                if r.kind == bloodline.RecordKind.Deliver { has_deliver = true }
+                if r.kind == bloodline.RecordKind.Timer { has_timer = true }
+                if r.kind == bloodline.RecordKind.Write { has_write = true }
+                if r.kind == bloodline.RecordKind.Fsync { has_fsync = true }
+                if r.kind == bloodline.RecordKind.DiskImage { has_disk_img = true }
+                if r.kind == bloodline.RecordKind.End { has_end = true }
+            }
+            assert has_epoch && has_boot && has_req && has_send && has_deliver
+            assert has_timer && has_write && has_fsync && has_disk_img && has_end
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "Echo matches Lean conformance/golden.tsv trace hashes and record counts byte-for-byte" {
+    // 1. calm echo 1 node seed 1 -> 940955aad8a06ddd, 12376 records
+    let c1 = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Calm)
+    c1.nodes = 1u8
+    c1.max_events = 5_000u32
+    let r1 = run_protocol(c1, 1u64, bloodline.FaultFilter.All, false)?
+    assert r1.records == 12_376u64
+    assert bloodline.hex64(r1.trace_hash) == "940955aad8a06ddd"
+
+    // 2. default echo 3 nodes seed 3 -> a11f30d4e05bfedc, 17679 records
+    let c2 = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Default)
+    c2.nodes = 3u8
+    c2.max_events = 5_000u32
+    let r2 = run_protocol(c2, 3u64, bloodline.FaultFilter.All, false)?
+    assert r2.records == 17_679u64
+    assert bloodline.hex64(r2.trace_hash) == "a11f30d4e05bfedc"
+
+    // 3. storm echo 3 nodes seed 5 -> 199ba52a4bd53a0d, 19082 records
+    let c3 = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Storm)
+    c3.nodes = 3u8
+    c3.max_events = 5_000u32
+    let r3 = run_protocol(c3, 5u64, bloodline.FaultFilter.All, false)?
+    assert r3.records == 19_082u64
+    assert bloodline.hex64(r3.trace_hash) == "199ba52a4bd53a0d"
+
+    // 4. storm echo 8 nodes seed 15 -> 3f6250a3942137ad, 17905 records
+    let c4 = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Storm)
+    c4.nodes = 8u8
+    c4.max_events = 5_000u32
+    let r4 = run_protocol(c4, 15u64, bloodline.FaultFilter.All, false)?
+    assert r4.records == 17_905u64
+    assert bloodline.hex64(r4.trace_hash) == "3f6250a3942137ad"
+}
+
+test "run_protocol returns ProtocolError.NotAvailable for Raft and Vein" {
+    let raft_cfg = bloodline.Config.profile(bloodline.ProtocolKind.Raft, bloodline.Profile.Calm)
+    let r_raft = try run_protocol(raft_cfg, 1u64, bloodline.FaultFilter.All, false)
+    assert r_raft == Result.Err<bloodline.RunResult, ProtocolError>(ProtocolError.NotAvailable { protocol: 1u8 })
+
+    let vein_cfg = bloodline.Config.profile(bloodline.ProtocolKind.Vein, bloodline.Profile.Calm)
+    let r_vein = try run_protocol(vein_cfg, 1u64, bloodline.FaultFilter.All, false)
+    assert r_vein == Result.Err<bloodline.RunResult, ProtocolError>(ProtocolError.NotAvailable { protocol: 2u8 })
+}
