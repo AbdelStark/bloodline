@@ -5,7 +5,9 @@ import {
   diffLogs,
   fnv1a64Hex,
   formatDivergenceReport,
+  generateRandomRuns,
   parseCliArgs,
+  validateConfigBytes,
 } from './compare.mjs';
 
 function makeSyntheticLog(recordCount, seed = 42n) {
@@ -175,12 +177,42 @@ test('compareRuns detects a modified wasm engine log and supports single-engine 
   assert.equal(missingGolden.failures[0].kind, 'golden_missing');
 });
 
+test('generateRandomRuns is deterministic, validates all configs, and hits boundary ppm rates', () => {
+  const runsA = generateRandomRuns(200, 12345n, { protocol: 'echo', maxEvents: 500 });
+  const runsB = generateRandomRuns(200, 12345n, { protocol: 'echo', maxEvents: 500 });
+  assert.deepEqual(runsA, runsB);
+
+  let zeroCount = 0;
+  let maxCount = 0;
+  let midCount = 0;
+  for (const r of runsA) {
+    const buf = Buffer.from(r.configB64, 'base64url');
+    validateConfigBytes(buf);
+    const drop = buf.readUInt32LE(20);
+    if (drop === 0) zeroCount++;
+    else if (drop === 1_000_000) maxCount++;
+    else midCount++;
+  }
+  assert.ok(zeroCount > 20, `expected boundary 0 ppm draws, got ${zeroCount}`);
+  assert.ok(maxCount > 20, `expected boundary 1_000_000 ppm draws, got ${maxCount}`);
+  assert.ok(midCount > 50, `expected uniform interior ppm draws, got ${midCount}`);
+
+  // Also validates raft and vein generated configs.
+  for (const proto of ['raft', 'vein']) {
+    for (const r of generateRandomRuns(50, 99n, { protocol: proto })) {
+      validateConfigBytes(Buffer.from(r.configB64, 'base64url'));
+    }
+  }
+});
+
 test('parseCliArgs validates engines, protocol, and flags', () => {
   const opts = parseCliArgs([
     '--engines',
     'lean,native,wasm',
-    '--set',
-    'shared',
+    '--random',
+    '500',
+    '--seed',
+    '1',
     '--protocol',
     'echo',
     '--jobs',
@@ -189,11 +221,15 @@ test('parseCliArgs validates engines, protocol, and flags', () => {
     '/tmp/bloodline.wasm',
   ]);
   assert.deepEqual(opts.engines, ['lean', 'native', 'wasm']);
+  assert.equal(opts.random, 500);
+  assert.equal(opts.seed, '1');
   assert.equal(opts.protocol, 'echo');
   assert.equal(opts.jobs, 4);
   assert.ok(opts.wasmBin.endsWith('bloodline.wasm'));
 
   assert.throws(() => parseCliArgs(['--engines', 'bogus']), /unsupported engine/);
   assert.throws(() => parseCliArgs(['--protocol', 'bogus']), /unsupported protocol/);
+  assert.throws(() => parseCliArgs(['--random', '0']), /--random/);
+  assert.throws(() => parseCliArgs(['--seed', 'abc']), /invalid --seed/);
   assert.throws(() => parseCliArgs(['--unknown']), /unknown argument/);
 });

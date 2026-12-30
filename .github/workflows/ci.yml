@@ -194,6 +194,9 @@ jobs:
       - name: Compare Lean, native, and wasm logs byte for byte (Echo shared set)
         run: node conformance/compare.mjs --engines lean,native,wasm --set shared --protocol echo --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --jobs 4
 
+      - name: Run 500 random differential Echo runs across Lean, native, and wasm
+        run: node conformance/compare.mjs --engines lean,native,wasm --protocol echo --random 500 --seed 1 --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --jobs 4
+
   wasm:
     name: wasm
     timeout-minutes: 15
