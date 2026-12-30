@@ -88,6 +88,7 @@ priv struct BuiltinState {
     elected_by_term: std.Map<u32, u8>,
     seen_prefixes: std.Map<PrefixKey, u64>,
     committed: Vec<CommittedEntry>,
+    highest_acked: u64,
     seen_requests: std.Map<u32, u64>,
 }
 
@@ -98,6 +99,7 @@ priv fn BuiltinState.new(set: MonitorSet) -> BuiltinState {
         elected_by_term: std.Map.new<u32, u8>(),
         seen_prefixes: std.Map.new<PrefixKey, u64>(),
         committed: Vec.new<CommittedEntry>(),
+        highest_acked: 0u64,
         seen_requests: std.Map.new<u32, u64>(),
     }
 }
@@ -107,6 +109,7 @@ priv fn BuiltinState.reset(mut st: BuiltinState) {
     st.elected_by_term = std.Map.new<u32, u8>()
     st.seen_prefixes = std.Map.new<PrefixKey, u64>()
     st.committed = Vec.new<CommittedEntry>()
+    st.highest_acked = 0u64
     st.seen_requests = std.Map.new<u32, u64>()
 }
 
@@ -195,7 +198,7 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
             let req_id = r.a.to_u32()
             match try st.seen_requests.get(req_id) {
                 .Ok(_) => {},
-                .Err(_) => st.seen_requests.insert(req_id, 0u64),
+                .Err(_) => st.seen_requests.insert(req_id, st.highest_acked),
             }
             Option.None<Violation>
         },
@@ -335,20 +338,34 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
                     }
                 },
                 6u8 => {
-                    // RequestAcked (unknown request or uncommitted index -> MalformedObservation)
+                    // RequestAcked: malformed check + V6 OrderViolation
                     let req_id = r.aux
                     let index = r.a
                     let clen = st.committed.len()
                     match try st.seen_requests.get(req_id) {
                         .Err(_) => mk_malformed(node, req_id, index, 0u64),
-                        .Ok(_) => if index < 1u64 || index > clen {
+                        .Ok(min_before) => if index < 1u64 || index > clen {
                             mk_malformed(node, req_id, index, clen)
+                        } else if st.set == MonitorSet.Raft && index <= min_before {
+                            mk_viol(ViolationKind.OrderViolation, node, req_id, index, min_before)
                         } else {
+                            if index > st.highest_acked {
+                                st.highest_acked = index
+                            }
                             Option.None<Violation>
                         },
                     }
                 },
-                7u8 => Option.None<Violation>,
+                7u8 => {
+                    // ReadServed: V5 StaleRead
+                    let req_id = r.aux
+                    let applied = r.a
+                    if st.set == MonitorSet.Raft && applied < st.highest_acked {
+                        mk_viol(ViolationKind.StaleRead, node, req_id, applied, st.highest_acked)
+                    } else {
+                        Option.None<Violation>
+                    }
+                },
                 8u8 => Option.None<Violation>,
                 9u8 => Option.None<Violation>,
                 _ => mk_malformed(node, r.aux, r.a, r.tag.to_u64()),
@@ -367,8 +384,8 @@ priv fn builtin_slot_free(move st: std.sync.Shared<std.sync.Mutex<BuiltinState>>
 }
 
 /// Built-in online safety monitor layer (RFC-0007#interface).
-/// Checks `MalformedObservation` for all sets, and V1..V4 (`TwoLeaders`, `LogMismatch`,
-/// `CommitDivergence`, `CommittedEntryLost`) when `MonitorSet.Raft` is active.
+/// Checks `MalformedObservation` for all sets, and V1..V6 (`TwoLeaders`, `LogMismatch`,
+/// `CommitDivergence`, `CommittedEntryLost`, `StaleRead`, `OrderViolation`) when `MonitorSet.Raft` is active.
 pub layer Builtin(set: MonitorSet): Monitor {
     let st: std.sync.Shared<std.sync.Mutex<BuiltinState>> = builtin_slot_new(set)
     defer builtin_slot_free(move st)
