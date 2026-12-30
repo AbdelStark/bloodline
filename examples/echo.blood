@@ -149,7 +149,6 @@ pub layer Echo(node_count: u8): bloodline.Protocol needs {
 }
 
 /// Run a bundled protocol selected from `cfg` with no external service needs (RFC-0003#entry-point).
-/// Returns `ProtocolError.NotAvailable` for Vein until Vein lands in M4.
 pub fn run_protocol(
     cfg: bloodline.Config,
     seed: u64,
@@ -163,6 +162,16 @@ pub fn run_protocol(
     } else if cfg.protocol == bloodline.ProtocolKind.code(bloodline.ProtocolKind.Raft) {
         let bug = RaftBug.from_u8(cfg.bug)
         provide { bloodline.Sim, Raft(cfg.nodes, bug), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(cfg, seed, filter, keep_log)
+        }
+    } else if cfg.protocol == bloodline.ProtocolKind.code(bloodline.ProtocolKind.Vein) {
+        let bug = VeinBug.from_u8(cfg.bug)
+        provide {
+            bloodline.Sim,
+            ReferenceVein(bug, VEIN_DEFAULT_CAPACITY),
+            VeinHarness(),
+            bloodline.Builtin(bloodline.MonitorSet.vein()),
+        } {
             bloodline.run(cfg, seed, filter, keep_log)
         }
     } else {

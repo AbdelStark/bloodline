@@ -107,9 +107,10 @@ pub fn format_shrink_summary(plan: Plan, initial_faults: u64, out_path: str) -> 
 priv fn ensure_shrink_protocol_available(cfg: bloodline.Config) fails { CliError } {
     if cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo)
         && cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Raft)
+        && cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Vein)
     {
         fail CliError.InvalidConfig {
-            message: "protocol code ${cfg.protocol} is not available yet (supported: echo, raft)",
+            message: "protocol code ${cfg.protocol} is not available (supported: raft, vein, echo)",
         }
     }
 }
@@ -164,7 +165,7 @@ pub fn execute_shrink(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         .Ok(r) => r,
         .Err(err) => match err {
             .NotAvailable { protocol } => fail CliError.InvalidConfig {
-                message: "protocol code ${protocol} is not available yet (supported: echo, raft)",
+                message: "protocol code ${protocol} is not available (supported: raft, vein, echo)",
             },
         },
     }

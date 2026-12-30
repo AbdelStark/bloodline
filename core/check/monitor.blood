@@ -62,6 +62,12 @@ priv struct PrefixKey {
     term: u32,
 }
 
+@derive(Copy, Eq, Hash)
+priv struct IssuedKey {
+    node: u8,
+    index: u64,
+}
+
 priv struct BuiltinNodeView {
     shadow_log: Vec<ShadowEntry>,
     leader_term: Option<u32>,
@@ -90,6 +96,7 @@ priv struct BuiltinState {
     committed: Vec<CommittedEntry>,
     highest_acked: u64,
     seen_requests: std.Map<u32, u64>,
+    issued_indices: std.Map<IssuedKey, bool>,
 }
 
 priv fn BuiltinState.new(set: MonitorSet) -> BuiltinState {
@@ -101,6 +108,7 @@ priv fn BuiltinState.new(set: MonitorSet) -> BuiltinState {
         committed: Vec.new<CommittedEntry>(),
         highest_acked: 0u64,
         seen_requests: std.Map.new<u32, u64>(),
+        issued_indices: std.Map.new<IssuedKey, bool>(),
     }
 }
 
@@ -111,6 +119,7 @@ priv fn BuiltinState.reset(mut st: BuiltinState) {
     st.committed = Vec.new<CommittedEntry>()
     st.highest_acked = 0u64
     st.seen_requests = std.Map.new<u32, u64>()
+    st.issued_indices = std.Map.new<IssuedKey, bool>()
 }
 
 priv fn mk_viol(kind: ViolationKind, node: u8, aux: u32, a: u64, b: u64) -> Option<Violation> {
@@ -366,7 +375,23 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
                         Option.None<Violation>
                     }
                 },
-                8u8 => Option.None<Violation>,
+                8u8 => {
+                    // IndexIssued: V7 IndexReused (per node, gated behind MonitorSet.Vein)
+                    if st.set != MonitorSet.Vein {
+                        Option.None<Violation>
+                    } else {
+                        let req_id = r.aux
+                        let index = r.a
+                        let key = IssuedKey { node, index }
+                        match try st.issued_indices.get(key) {
+                            .Ok(_) => mk_viol(ViolationKind.IndexReused, node, req_id, index, index),
+                            .Err(_) => {
+                                st.issued_indices.insert(key, true)
+                                Option.None<Violation>
+                            },
+                        }
+                    }
+                },
                 9u8 => Option.None<Violation>,
                 _ => mk_malformed(node, r.aux, r.a, r.tag.to_u64()),
             }
