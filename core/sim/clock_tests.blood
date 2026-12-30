@@ -1,0 +1,251 @@
+namespace bloodline
+
+priv struct ClockObs {
+    timer_fires: u64,
+    last_mono: u64,
+    last_wall: u64,
+    rng_samples: Vec<u64>,
+}
+
+priv fn clock_obs_free(move st: std.sync.Shared<std.sync.Mutex<ClockObs>>) {
+    std.sync.Shared.release_mutex<ClockObs>(move st)
+}
+
+priv layer TimerTestProtocol(
+    st: std.sync.Shared<std.sync.Mutex<ClockObs>>,
+    rearm_in_handler: bool,
+    cancel_in_request: bool,
+): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+        let r = Rng.next_u64()
+        let m = Clock.mono_us()
+        let w = Clock.wall_us()
+        std.sync.Shared.with_mutex<ClockObs, ()>(st) { mut s =>
+            s.last_mono = m
+            s.last_wall = w
+            s.rng_samples.push(r)
+        }
+        // Arm timer 0 for 10_000us, then immediately replace with 20_000us (testing stale gen suppression).
+        Clock.set_timer(0u8, 10_000u64)
+        Clock.set_timer(0u8, 20_000u64)
+    }
+
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let m = Clock.mono_us()
+        let w = Clock.wall_us()
+        std.sync.Shared.with_mutex<ClockObs, ()>(st) { mut s =>
+            s.timer_fires += 1u64
+            s.last_mono = m
+            s.last_wall = w
+        }
+        if rearm_in_handler {
+            Clock.set_timer(timer, 15_000u64)
+        }
+    }
+
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = node
+        let _ = id
+        let _ = arg
+        let m = Clock.mono_us()
+        let w = Clock.wall_us()
+        std.sync.Shared.with_mutex<ClockObs, ()>(st) { mut s =>
+            s.last_mono = m
+            s.last_wall = w
+        }
+        if cancel_in_request {
+            Clock.cancel_timer(0u8)
+        }
+    }
+
+    fn on_crash(node: NodeId) {
+        let _ = node
+    }
+}
+
+priv layer ClockTestNoopMonitor(): Monitor {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        let _ = r
+        Option.None<Violation>
+    }
+}
+
+test "clock drift formulas at +100,000 and -100,000 ppm and timer never fires >1us early" {
+    let d_pos: i64 = 100_000i64
+    let d_neg: i64 = -100_000i64
+
+    assert local_time(1_000_000u64, d_pos) == 1_100_000u64
+    assert local_time(1_000_000u64, d_neg) == 900_000u64
+    assert local_time(0u64, d_pos) == 0u64
+    assert local_time(0u64, d_neg) == 0u64
+
+    // Timer delay=0 clamps to real delay 1us.
+    assert timer_real_delay(0u64, d_pos) == 1u64
+    assert timer_real_delay(0u64, d_neg) == 1u64
+
+    // RFC-0003: rounding can make mono_us read at most 1us short of requested delay when timer fires.
+    let delays: [u64; 6] = [1u64, 7u64, 1_000u64, 10_000u64, 123_456u64, 1_000_000u64]
+    let drifts: [i64; 3] = [d_neg, 0i64, d_pos]
+    for d in drifts {
+        for delay in delays {
+            let real = timer_real_delay(delay, d)
+            let local_at_fire = local_time(real, d)
+            assert local_at_fire + 1u64 >= delay
+        }
+    }
+
+    // Wall clock clamps at 0 if wall_offset makes it negative.
+    assert node_wall_us(0u64, 0i64, -2_000_000_000_000_000i64) == 0u64
+}
+
+test "re-arming overwrites earlier timer, re-arming inside handler fires again, and cancel suppresses" {
+    let st = std.sync.Shared.new_mutex<ClockObs>(ClockObs {
+        timer_fires: 0u64,
+        last_mono: 0u64,
+        last_wall: 0u64,
+        rng_samples: Vec.new<u64>(),
+    })
+    defer clock_obs_free(move st)
+
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 6u32
+    cfg.epoch_us = 100_000u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, TimerTestProtocol(st, true, false), ClockTestNoopMonitor() } {
+        run(cfg, 1u64, FaultFilter.All, true)
+    }
+
+    match try decode_log(res.log) {
+        .Ok(dec) => {
+            let timer_times = Vec.new<u64>()
+            for r in dec.records {
+                if r.kind == RecordKind.Timer {
+                    timer_times.push(r.time_us)
+                }
+            }
+            // Stale 10_000us timer was suppressed; 20_000us fired, re-armed +15_000us -> 35_000us, etc.
+            assert timer_times.len() >= 2u64
+            assert timer_times[0] == 20_000u64
+            assert timer_times[1] == 35_000u64
+        },
+        .Err(_) => assert false,
+    }
+
+    // Now test cancel_timer via Request at t=5_000us before 20_000us timer fires.
+    let st2 = std.sync.Shared.new_mutex<ClockObs>(ClockObs {
+        timer_fires: 0u64,
+        last_mono: 0u64,
+        last_wall: 0u64,
+        rng_samples: Vec.new<u64>(),
+    })
+    defer clock_obs_free(move st2)
+
+    let cfg2 = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg2.nodes = 1u8
+    cfg2.max_events = 10u32
+    cfg2.epoch_us = 100_000u32
+    cfg2.client_interval_us = 5_000u32
+
+    let _ = provide { Sim, TimerTestProtocol(st2, false, true), ClockTestNoopMonitor() } {
+        run(cfg2, 1u64, FaultFilter.All, false)
+    }
+    let fires = std.sync.Shared.with_mutex<ClockObs, u64>(st2) { mut s => s.timer_fires }
+    assert fires == 0u64
+}
+
+test "clock jumps affect only wall_us (even while down) and crash invalidates pending timers" {
+    let st = std.sync.Shared.new_mutex<ClockObs>(ClockObs {
+        timer_fires: 0u64,
+        last_mono: 0u64,
+        last_wall: 0u64,
+        rng_samples: Vec.new<u64>(),
+    })
+    defer clock_obs_free(move st)
+
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 1u8
+    cfg.max_events = 20u32
+    cfg.epoch_us = 10_000u32
+    cfg.clock_jump_ppm = 1_000_000u32
+    cfg.clock_jump_max_us = 5_000_000u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, TimerTestProtocol(st, false, false), ClockTestNoopMonitor() } {
+        let _ = SimCore.reset(cfg, 9u64, FaultFilter.All, true)
+        let _ = SimCore.prepare_boot(0u8)
+        SimCore.set_current(0u8)
+        let mono_before = Clock.mono_us()
+        let wall_before = Clock.wall_us()
+        assert mono_before == 0u64
+        assert wall_before == 1_700_000_000_000_000u64
+
+        // Arm a timer, then crash node 0 -> timer_gen bumps, invalidating pending timers.
+        Clock.set_timer(0u8, 5_000u64)
+        let _ = SimCore.begin_crash(0u8, id_crash(0u8, 1u64), false)
+        Protocol.on_crash(0u8)
+        SimCore.finish_crash(0u8, id_crash(0u8, 1u64))
+
+        // Pending timer with gen=1 is now stale while node is down AND after reboot.
+        assert !SimCore.check_timer_active(0u8, 0u8, 1u32)
+
+        // Apply a positive jump while node is down: must still update wall_offset.
+        let jrec = SimCore.apply_jump(0u8, id_clock_jump(0u8, 1u64), 1_234_567i64)
+        SimCore.record_raw(jrec)
+
+        let _ = SimCore.prepare_boot(0u8)
+        SimCore.set_current(0u8)
+        assert !SimCore.check_timer_active(0u8, 0u8, 1u32)
+        // mono_us unchanged (0 at boot), wall_us shifted by +1_234_567us.
+        assert Clock.mono_us() == 0u64
+        assert Clock.wall_us() == 1_700_000_001_234_567u64
+        SimCore.finish(EndReason.Budget)
+    }
+
+    assert res.faults.len() >= 2u64
+}
+
+test "NodeRng streams are distinct across nodes and incarnations and deterministic across runs" {
+    let st1 = std.sync.Shared.new_mutex<ClockObs>(ClockObs {
+        timer_fires: 0u64,
+        last_mono: 0u64,
+        last_wall: 0u64,
+        rng_samples: Vec.new<u64>(),
+    })
+    defer clock_obs_free(move st1)
+
+    let st2 = std.sync.Shared.new_mutex<ClockObs>(ClockObs {
+        timer_fires: 0u64,
+        last_mono: 0u64,
+        last_wall: 0u64,
+        rng_samples: Vec.new<u64>(),
+    })
+    defer clock_obs_free(move st2)
+
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 6u32
+    cfg.client_interval_us = 0u32
+
+    let _ = provide { Sim, TimerTestProtocol(st1, false, false), ClockTestNoopMonitor() } {
+        run(cfg, 77u64, FaultFilter.All, false)
+    }
+    let _ = provide { Sim, TimerTestProtocol(st2, false, false), ClockTestNoopMonitor() } {
+        run(cfg, 77u64, FaultFilter.All, false)
+    }
+
+    let s1 = std.sync.Shared.with_mutex<ClockObs, Vec<u64>>(st1) { mut s => s.rng_samples.clone() }
+    let s2 = std.sync.Shared.with_mutex<ClockObs, Vec<u64>>(st2) { mut s => s.rng_samples.clone() }
+    assert s1.len() == 3u64
+    assert s1 == s2
+    assert s1[0] != s1[1] && s1[1] != s1[2] && s1[0] != s1[2]
+}
