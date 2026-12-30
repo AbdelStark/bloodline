@@ -9,6 +9,7 @@ htmlcov/
 dist/
 site-dist/
 site/emit/out/
+site/play/engine/
 .blood/
 spec/.lake/
 .cache/

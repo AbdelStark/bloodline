@@ -301,6 +301,20 @@ jobs:
         with:
           node-version-file: '.node-version'
 
+      - name: Setup Blood toolchain
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+
+      - name: Install clang-18 and lld-18 for wasm32 linking
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Build freestanding wasm32 module for site
+        run: |
+          mkdir -p site/play/engine/v1
+          blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o site/play/engine/v1/bloodline.wasm
+
       - name: Build Lean specification
         uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
         with:
