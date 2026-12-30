@@ -427,7 +427,7 @@ priv fn run_once(
         .Ok(res) => res,
         .Err(err) => match err {
             .NotAvailable { protocol } => fail CliError.InvalidConfig {
-                message: "protocol code ${protocol} is not available yet (supported: echo, raft)",
+                message: "protocol code ${protocol} is not available (supported: raft, vein, echo)",
             },
         },
     }

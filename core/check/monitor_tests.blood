@@ -391,3 +391,41 @@ test "V6 OrderViolation trigger and near-miss (shared monitor_cases.tsv)" {
         assert Monitor.observe(rec_observe(11u64, 0u8, 6u8, 11u32, 3u64, 0u64)) is .None
     }
 }
+
+test "V7 IndexReused trigger, per-node independence near-miss, and MonitorSet gating" {
+    // Trigger: node 0 issues index 2 twice -> IndexReused (kind 7, aux=req_id, a=2, b=2).
+    provide { Builtin(MonitorSet.vein()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 8u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 8u8, 2u32, 2u64, 0u64)) is .None
+        let v = Monitor.observe(rec_observe(3u64, 0u8, 8u8, 3u32, 2u64, 0u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.IndexReused,
+            node: 0u8,
+            aux: 3u32,
+            a: 2u64,
+            b: 2u64,
+        })
+    }
+
+    // Near-miss: nodes 0 and 1 are independent signers, so both issuing index 0 is valid.
+    provide { Builtin(MonitorSet.vein()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 8u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 1u8, 8u8, 2u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 8u8, 3u32, 1u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 1u8, 8u8, 4u32, 1u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 0u8, 9u8, 5u32, 0u64, 0u64)) is .None
+    }
+
+    // Gating: MonitorSet.Raft ignores IndexIssued duplicates.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 8u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 8u8, 2u32, 0u64, 0u64)) is .None
+    }
+
+    // Reset on Epoch 0 clears issued indices between runs.
+    provide { Builtin(MonitorSet.vein()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 8u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_epoch(0u64, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 8u8, 2u32, 0u64, 0u64)) is .None
+    }
+}

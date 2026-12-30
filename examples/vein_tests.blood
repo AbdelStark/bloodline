@@ -364,3 +364,87 @@ test "VeinHarness + ReferenceVein matches Lean golden trace_hash on calm vein se
     assert res.violation is .None
     assert bloodline.hex64(res.trace_hash) == "42d1851f59738be2"
 }
+
+test "Vein IssueBeforeSync golden seed triggers IndexReused, shrinks to <= 3 faults with 1-minimality, and passes cleanly" {
+    // 1. Golden failing seed from golden.tsv: `default vein 1 IssueBeforeSync 6` -> 00f1826c45eaa0b3, IndexReused.
+    let cfg = bloodline.Config.profile(.Vein, .Default)
+    cfg.nodes = 1u8
+    cfg.max_events = 5_000u32
+    cfg.bug = 1u8
+
+    let fail_res = match try run_protocol(cfg, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match fail_res.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.IndexReused,
+        .None => assert false,
+    }
+    assert bloodline.hex64(fail_res.trace_hash) == "00f1826c45eaa0b3"
+
+    // 2. Shrink golden seed -> minimal == true, faults.len() <= 3, and 1-minimal.
+    let shrunk = match try bloodline.shrink(cfg, 6u64, bloodline.ShrinkOptions.default(), { c, filter =>
+        provide {
+            bloodline.Sim,
+            ReferenceVein(VeinBug.IssueBeforeSync, VEIN_DEFAULT_CAPACITY),
+            VeinHarness(),
+            bloodline.Builtin(bloodline.MonitorSet.vein()),
+        } {
+            bloodline.run(c, 6u64, filter, false)
+        }
+    }) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert shrunk.minimal
+    assert shrunk.violation.kind == bloodline.ViolationKind.IndexReused
+    assert shrunk.faults.len() > 0u64
+    assert shrunk.faults.len() <= 3u64
+    assert shrunk.runs <= 2_000u32
+
+    // Verify 1-minimality under candidate event budget.
+    let cand_cfg = cfg
+    if fail_res.steps * 2u64 < cand_cfg.max_events.to_u64() {
+        cand_cfg.max_events = (fail_res.steps * 2u64).to_u32()
+    }
+    let i: u64 = 0u64
+    while i < shrunk.faults.len() {
+        let sub = Vec.new<u64>()
+        let j: u64 = 0u64
+        while j < shrunk.faults.len() {
+            if j != i {
+                sub.push(shrunk.faults[j])
+            }
+            j += 1u64
+        }
+        let check_r = match try run_protocol(cand_cfg, 6u64, bloodline.FaultFilter.Only { ids: sub }, false) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        match check_r.violation {
+            .Some(v) => assert v.kind != bloodline.ViolationKind.IndexReused,
+            .None => {},
+        }
+        i += 1u64
+    }
+
+    // 3. Same seed passes cleanly with bug = 0 (None).
+    cfg.bug = 0u8
+    let clean_res = match try run_protocol(cfg, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean_res.violation is .None
+}
