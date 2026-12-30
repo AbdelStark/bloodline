@@ -25,5 +25,6 @@ theorem package_builds : True := trivial
 #print axioms Bloodline.Proofs.Raft.majority_intersection
 #print axioms Bloodline.Proofs.Raft.election_safety
 #print axioms Bloodline.Proofs.Raft.election_safety_history
+#print axioms Bloodline.Proofs.Raft.log_matching
 
 end Bloodline.Audit
