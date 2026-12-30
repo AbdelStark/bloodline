@@ -357,6 +357,9 @@ jobs:
           /tmp/bloodline-bench --commit "${GITHUB_SHA}" --ci --out /tmp/bench-native.json
           node bench/wasm.mjs --wasm /tmp/bloodline.wasm --merge-native /tmp/bench-native.json --out /tmp/bench-latest.json
 
+      - name: Compare against bench/baseline.json
+        run: node bench/compare.mjs bench/baseline.json /tmp/bench-latest.json
+
       - name: Upload benchmark result document
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
