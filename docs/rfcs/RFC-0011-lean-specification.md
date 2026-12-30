@@ -123,7 +123,7 @@ Proof outline for RAFT-2. Follows from RAFT-1 history form, plus: leaders only a
 
 | ID | Assumption | Backed by |
 |---|---|---|
-| ASM-WAL | After a crash, the stable records are a prefix of those written, and include every batch whose commit returned | WAL-1, WAL-2 by test; OQ-1 |
+| ASM-WAL | After a crash, the stable records are a prefix of those written, and include every batch whose commit returned | WAL-1, WAL-2 by test in v0.1.0; Lean proof scheduled for v0.2 (OQ-1) |
 | ASM-CORRESPOND | Blood's Raft performs the effects that Lean's `handle` returns | Differential logs (RFC-0012) |
 | ASM-ANCHOR | At most one Vein copy is rolled back | Stated assumption (RFC-0010) |
 | ASM-LEAN | Lean's kernel and compiler are correct | Accepted |
@@ -178,7 +178,7 @@ M1, before any Blood engine code. `spec/` is then read-only for ordinary changes
 
 ## Open Questions
 
-- OQ-1, shared with [RFC-0005](RFC-0005-linear-tokens-and-wal.md#open-questions): prove WAL-1 and WAL-2 in Lean.
+- **OQ-1 (Resolved: scheduled for v0.2)**, shared with [RFC-0005](RFC-0005-linear-tokens-and-wal.md#open-questions): proving WAL-1 to WAL-3 over the byte-level CRC-32C chain and crash disk model is estimated at 400 to 600 lines of Lean without Mathlib and is scheduled for v0.2; v0.1.0 relies on the exhaustive M2 WAL test suite and differential conformance.
 
 ## References
 
