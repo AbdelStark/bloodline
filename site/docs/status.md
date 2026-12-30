@@ -11,7 +11,7 @@ There is no release, and nothing is stable before version 1.0.
 | Lean model | Event loop, disk, write-ahead log, monitors, Raft, Vein and Echo, with the binary log format |
 | Simulator in Blood | Event loop, network, disk, faults, monitors, live loopback adapters, and freestanding WebAssembly module |
 | Protocols in Blood | Echo, Raft (with planted bug modes), and Vein recovery (`examples/`) |
-| Command line | `bloodline run`, `bloodline replay`, `bloodline fuzz`, and `bloodline shrink` |
+| Command line | `bloodline run`, `bloodline replay`, and `bloodline shrink` |
 | Comparison of the engines | All 256 shared runs match byte for byte across Lean 4, Blood native, and Blood WebAssembly |
 | Trace shrinker | Four-phase fault shrinker reducing planted Raft failures to minimal reproducers |
 | Benchmarks | Native and WebAssembly throughput, memory, shrink times, and module size in `bench/baseline.json` |

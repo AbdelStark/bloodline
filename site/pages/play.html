@@ -9,7 +9,7 @@
 <p>The interactive browser simulator (<code>bloodline.wasm</code>, {{bench_wasm_gzip_kib}} KiB gzipped) runs on this path once the worker and timeline canvas land. Its wire contract and URL format are specified in <a href="{{up}}docs/rfcs/RFC-0014-wasm-module-and-visualizer.html">RFC-0014</a>.</p>
 
 <h2>Run any seed locally</h2>
-<p>The native command line replays, fuzzes, and shrinks any seed today:</p>
+<p>The native command line runs, replays, and shrinks any seed today:</p>
 <pre><code>blood run --release bloodline_cli.main -- replay --protocol raft --seed 118 --profile storm --bug ack-before-fsync
 blood run --release bloodline_cli.main -- shrink --protocol raft --seed 37393 --profile default --bug vote-amnesia</code></pre>
 <p>See <a href="{{up}}docs/start.html">Run the model</a> and <a href="{{up}}docs/rfcs/RFC-0013-command-line.html">RFC-0013</a> for all flags and exit codes.</p>
