@@ -1,0 +1,411 @@
+namespace bloodline_cli
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "exit codes match RFC-0013 and never use 1 or 101" {
+    assert EXIT_OK == 0u8
+    assert EXIT_INVALID == 2u8
+    assert EXIT_IO == 3u8
+    assert EXIT_VIOLATION == 10u8
+    assert EXIT_NONDETERMINISM == 11u8
+    assert EXIT_NO_VIOLATION == 12u8
+
+    let e_args = CliError.InvalidArgs { message: "bad flag" }
+    let e_cfg = CliError.InvalidConfig { message: "bad cfg" }
+    let e_io = CliError.Io { path: "/tmp/x", cause: "denied" }
+    let e_nd = CliError.Nondeterminism { message: "hash mismatch" }
+    let e_nv = CliError.NoViolation { message: "seed passed" }
+
+    assert CliError.exit_code(e_args) == 2u8
+    assert CliError.exit_code(e_cfg) == 2u8
+    assert CliError.exit_code(e_io) == 3u8
+    assert CliError.exit_code(e_nd) == 11u8
+    assert CliError.exit_code(e_nv) == 12u8
+
+    let io_msg = CliError.format(e_io)
+    assert str_contains(io_msg, "/tmp/x")
+    assert str_contains(io_msg, "denied")
+}
+
+test "default config options match RFC-0013 defaults" {
+    let empty: [str; 0] = []
+    let cfg = match try parse_config_args(empty) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Raft, .Default)
+        },
+    }
+    assert cfg == bloodline.Config.profile(.Raft, .Default)
+    assert cfg.protocol == 1u8
+    assert cfg.nodes == 3u8
+    assert cfg.bug == 0u8
+
+    let vein_args: [str; 2] = ["--protocol", "vein"]
+    let vein_cfg = match try parse_config_args(vein_args) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Vein, .Default)
+        },
+    }
+    assert vein_cfg.protocol == 2u8
+    assert vein_cfg.nodes == 1u8
+
+    let echo_args: [str; 4] = ["--protocol=echo", "--profile=calm", "--nodes", "8"]
+    let echo_cfg = match try parse_config_args(echo_args) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Echo, .Calm)
+        },
+    }
+    assert echo_cfg.protocol == 3u8
+    assert echo_cfg.nodes == 8u8
+    assert echo_cfg.drop_ppm == 0u32
+}
+
+test "bug flags and repeatable --set overrides" {
+    let args: [str; 10] = [
+        "--protocol", "raft",
+        "--nodes", "5",
+        "--bug", "ack-before-fsync",
+        "--profile", "storm",
+        "--set", "max_events=5000",
+    ]
+    let cfg = match try parse_config_args(args) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Raft, .Storm)
+        },
+    }
+    assert cfg.protocol == 1u8
+    assert cfg.nodes == 5u8
+    assert cfg.bug == 2u8
+    assert cfg.max_events == 5_000u32
+    assert cfg.drop_ppm == 100_000u32
+
+    let multi_set: [str; 7] = [
+        "--protocol", "vein",
+        "--bug", "issue-before-sync",
+        "--set", "drop_ppm=1234",
+        "--set=rollback_ppm=500",
+    ]
+    let vcfg = match try parse_config_args(multi_set) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Vein, .Default)
+        },
+    }
+    assert vcfg.bug == 1u8
+    assert vcfg.drop_ppm == 1_234u32
+    assert vcfg.rollback_ppm == 500u32
+}
+
+test "chaos decodes valid base64url and rejects conflicts" {
+    let base = bloodline.Config.profile(.Echo, .Storm)
+    let encoded = bloodline.Config.encode_base64url(base)
+
+    let ok_args: [str; 2] = ["--chaos", encoded.clone()]
+    let decoded = match try parse_config_args(ok_args) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            bloodline.Config.profile(.Raft, .Default)
+        },
+    }
+    assert decoded == base
+
+    // --chaos with --profile must fail with exit 2.
+    let conflict_profile: [str; 4] = ["--chaos", encoded.clone(), "--profile", "calm"]
+    let rejected_count: u64 = 0u64
+    match try parse_config_args(conflict_profile) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--chaos")
+            assert str_contains(CliError.format(err), "--profile")
+            rejected_count += 1u64
+        },
+    }
+
+    // --chaos with --protocol, --nodes, --bug, --set must also fail with exit 2.
+    let conflict_proto: [str; 4] = ["--protocol", "raft", "--chaos", encoded.clone()]
+    match try parse_config_args(conflict_proto) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--protocol")
+            rejected_count += 1u64
+        },
+    }
+    let conflict_nodes: [str; 4] = ["--nodes", "3", "--chaos", encoded.clone()]
+    match try parse_config_args(conflict_nodes) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--nodes")
+            rejected_count += 1u64
+        },
+    }
+    let conflict_bug: [str; 4] = ["--bug", "vote-amnesia", "--chaos", encoded.clone()]
+    match try parse_config_args(conflict_bug) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--bug")
+            rejected_count += 1u64
+        },
+    }
+    let conflict_set: [str; 4] = ["--set", "drop_ppm=0", "--chaos", encoded]
+    match try parse_config_args(conflict_set) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--set")
+            rejected_count += 1u64
+        },
+    }
+    assert rejected_count == 5u64
+}
+
+test "out-of-range --set names field and bounds and exits 2" {
+    let checked: u64 = 0u64
+
+    let bad_drop: [str; 2] = ["--set", "drop_ppm=1000001"]
+    match try parse_config_args(bad_drop) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "drop_ppm")
+            assert str_contains(msg, "1000001")
+            assert str_contains(msg, "0..=1000000")
+            checked += 1u64
+        },
+    }
+
+    let bad_drift: [str; 2] = ["--set", "clock_drift_ppm=100001"]
+    match try parse_config_args(bad_drift) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "clock_drift_ppm")
+            assert str_contains(msg, "0..=100000")
+            checked += 1u64
+        },
+    }
+
+    let bad_raft_rollback: [str; 4] = ["--protocol", "raft", "--set", "rollback_ppm=1"]
+    match try parse_config_args(bad_raft_rollback) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "rollback_ppm")
+            assert str_contains(msg, "raft")
+            checked += 1u64
+        },
+    }
+
+    let bad_latency: [str; 4] = ["--set", "latency_min_us=50000", "--set", "latency_max_us=10000"]
+    match try parse_config_args(bad_latency) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "latency_max_us")
+            assert str_contains(msg, "latency_min_us")
+            checked += 1u64
+        },
+    }
+
+    let bad_unknown_field: [str; 2] = ["--set", "bogus_field=42"]
+    match try parse_config_args(bad_unknown_field) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "bogus_field")
+            checked += 1u64
+        },
+    }
+
+    let bad_bug_proto: [str; 4] = ["--protocol", "vein", "--bug", "vote-amnesia"]
+    match try parse_config_args(bad_bug_proto) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            let msg = CliError.format(err)
+            assert str_contains(msg, "vote-amnesia")
+            assert str_contains(msg, "raft")
+            checked += 1u64
+        },
+    }
+
+    assert checked == 6u64
+}
+
+test "top-level parsing handles --version, --help, subcommands, and errors" {
+    let v_args: [str; 1] = ["--version"]
+    match try parse_top_level(v_args) {
+        .Ok(act) => assert act == TopAction.Version,
+        .Err(_) => assert false,
+    }
+    assert version_text() == "bloodline 0.1.0\n"
+
+    let h_args: [str; 1] = ["--help"]
+    match try parse_top_level(h_args) {
+        .Ok(act) => assert act == TopAction.Help { topic: "" },
+        .Err(_) => assert false,
+    }
+    assert str_contains(help_text(""), "--chaos")
+    assert str_contains(help_text("replay"), "bloodline replay")
+
+    let sub_h: [str; 2] = ["run", "--help"]
+    match try parse_top_level(sub_h) {
+        .Ok(act) => assert act == TopAction.Help { topic: "run" },
+        .Err(_) => assert false,
+    }
+
+    let errors: u64 = 0u64
+    let bad_flag: [str; 1] = ["--unknown"]
+    match try parse_top_level(bad_flag) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "--unknown")
+            errors += 1u64
+        },
+    }
+    let bad_cmd: [str; 1] = ["bogus"]
+    match try parse_top_level(bad_cmd) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            assert str_contains(CliError.format(err), "bogus")
+            errors += 1u64
+        },
+    }
+    let empty: [str; 0] = []
+    match try parse_top_level(empty) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errors += 1u64
+        },
+    }
+    assert errors == 3u64
+}
+
+test "NO_COLOR policy and error formatting" {
+    assert !color_enabled_with(Option.Some("1"), true)
+    assert color_enabled_with(Option.Some(""), true)
+    assert color_enabled_with(Option.None<str>, true)
+    assert !color_enabled_with(Option.None<str>, false)
+
+    let err = CliError.InvalidArgs { message: "bad option" }
+    let plain = format_error_line(err, false)
+    let colored = format_error_line(err, true)
+    assert plain == "error: bad option\n"
+    assert str_contains(colored, "\x1b[31m")
+    assert str_contains(colored, "bad option")
+}
+
+test "atomic_temp_path and write_file_atomic" {
+    assert atomic_temp_path("out.log") == ".out.log.bloodline.tmp"
+    assert atomic_temp_path("/tmp/dir/out.log") == "/tmp/dir/.out.log.bloodline.tmp"
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp_root = std.sys.temp_dir()
+        let base_dir = "${tmp_root}/bloodline_cli_atomic_test"
+        match try std.sys.Fs.make_dir_all(base_dir) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let target = "${base_dir}/result.txt"
+        let tmp = atomic_temp_path(target)
+
+        let payload1: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+        match try write_file_atomic(target, payload1) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let r1: Option<str> = try std.sys.Fs.read_text(target)
+        let read1 = match r1 {
+            .Some(s) => s,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        assert read1 == "hello"
+
+        // Temp file must not remain after atomic rename.
+        let tmp_exists = match try std.sys.Fs.exists(tmp) {
+            .Ok(b) => b,
+            .Err(_) => true,
+        }
+        assert !tmp_exists
+
+        // Overwrite atomically with new contents.
+        let payload2: [u8; 2] = [111u8, 107u8]
+        match try write_file_atomic(target, payload2) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let r2: Option<str> = try std.sys.Fs.read_text(target)
+        let read2 = match r2 {
+            .Some(s) => s,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        assert read2 == "ok"
+
+        // Writing to a non-existent directory fails with CliError.Io (exit 3).
+        let bad_target = "${base_dir}/no_such_dir/out.log"
+        let io_failed = false
+        match try write_file_atomic(bad_target, payload2) {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert CliError.exit_code(err) == EXIT_IO
+                assert str_contains(CliError.format(err), bad_target)
+                io_failed = true
+            },
+        }
+        assert io_failed
+
+        let _ = try std.sys.Fs.remove(target)
+    }
+}

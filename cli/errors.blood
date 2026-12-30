@@ -1,0 +1,140 @@
+namespace bloodline_cli
+
+/// Exit code: completed, no violation (RFC-0013).
+pub const EXIT_OK: u8 = 0u8
+
+/// Exit code: invalid arguments, config, or plan file (RFC-0013).
+pub const EXIT_INVALID: u8 = 2u8
+
+/// Exit code: host file I/O error (RFC-0013).
+pub const EXIT_IO: u8 = 3u8
+
+/// Exit code: violation found (`run`, `replay`) or shrunk successfully (`shrink`) (RFC-0013).
+pub const EXIT_VIOLATION: u8 = 10u8
+
+/// Exit code: nondeterminism or plan hash mismatch (RFC-0013).
+pub const EXIT_NONDETERMINISM: u8 = 11u8
+
+/// Exit code: `shrink` was given a seed that does not fail (RFC-0013).
+pub const EXIT_NO_VIOLATION: u8 = 12u8
+
+/// Closed CLI error taxonomy mapping directly to RFC-0013 exit codes (04-error-model.md).
+@derive(Eq, Show)
+pub enum CliError {
+    InvalidArgs { message: str },
+    InvalidConfig { message: str },
+    Io { path: str, cause: str },
+    Nondeterminism { message: str },
+    NoViolation { message: str },
+}
+
+/// Return the RFC-0013 exit code for `e`. Never returns `1` or `101`.
+pub fn CliError.exit_code(e: CliError) -> u8 {
+    match e {
+        .InvalidArgs { message: _ } => EXIT_INVALID,
+        .InvalidConfig { message: _ } => EXIT_INVALID,
+        .Io { path: _, cause: _ } => EXIT_IO,
+        .Nondeterminism { message: _ } => EXIT_NONDETERMINISM,
+        .NoViolation { message: _ } => EXIT_NO_VIOLATION,
+    }
+}
+
+/// Format `e` as a single human-readable diagnostic message (without leading `error: `).
+pub fn CliError.format(e: CliError) -> str {
+    match e {
+        .InvalidArgs { message } => message.clone(),
+        .InvalidConfig { message } => message.clone(),
+        .Io { path, cause } => if path.len() > 0u64 {
+            "I/O error on '${path}': ${cause}"
+        } else {
+            "I/O error: ${cause}"
+        },
+        .Nondeterminism { message } => message.clone(),
+        .NoViolation { message } => message.clone(),
+    }
+}
+
+/// Format a `bloodline.ConfigError` with field name and bounds (RFC-0006, 04-error-model.md ERR-3).
+pub fn format_config_error(err: bloodline.ConfigError, protocol: u8) -> str {
+    match err {
+        .Length { got } =>
+            "invalid config length ${got} (expected 80 bytes / 107 base64url chars)",
+        .Version { got } =>
+            "unsupported config version ${got} (expected 1; link may require a newer engine)",
+        .UnknownProtocol { got } =>
+            "unknown protocol code ${got} (allowed: 1 raft, 2 vein, 3 echo)",
+        .UnknownBug { protocol: p, got } =>
+            "unknown bug code ${got} for protocol ${p}",
+        .OutOfRange { offset, value } => format_offset_bounds(offset, value, protocol),
+    }
+}
+
+priv fn format_offset_bounds(offset: u8, value: u64, protocol: u8) -> str {
+    if offset == 3u8 {
+        if protocol == 1u8 {
+            return "field 'nodes' value ${value} is out of range (allowed for raft: 3 or 5)"
+        }
+        return "field 'nodes' value ${value} is out of range (allowed: 1..=8)"
+    }
+    if offset == 4u8 {
+        return "field 'max_events' value ${value} is out of range (allowed: 1..=10000000)"
+    }
+    if offset == 8u8 {
+        return "field 'epoch_us' value ${value} is out of range (allowed: 1000..=60000000)"
+    }
+    if offset == 12u8 {
+        return "field 'latency_min_us' value ${value} is out of range (allowed: 1..=10000000)"
+    }
+    if offset == 16u8 {
+        return "field 'latency_max_us' value ${value} is out of range (allowed: 1..=10000000 and >= latency_min_us)"
+    }
+    if offset == 20u8 {
+        return "field 'drop_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 24u8 {
+        return "field 'dup_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 28u8 {
+        return "field 'reorder_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 32u8 {
+        return "field 'reorder_window_us' value ${value} is out of range (allowed: 1..=60000000)"
+    }
+    if offset == 36u8 {
+        return "field 'partition_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 40u8 {
+        return "field 'partition_asym_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 44u8 {
+        return "field 'crash_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 48u8 {
+        return "field 'downtime_max_us' value ${value} is out of range (allowed: 1..=60000000)"
+    }
+    if offset == 52u8 {
+        return "field 'clock_drift_ppm' value ${value} is out of range (allowed: 0..=100000)"
+    }
+    if offset == 56u8 {
+        return "field 'clock_jump_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 60u8 {
+        return "field 'clock_jump_max_us' value ${value} is out of range (allowed: 1..=60000000)"
+    }
+    if offset == 64u8 {
+        return "field 'disk_lose_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 68u8 {
+        return "field 'disk_tear_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 72u8 {
+        if protocol == 1u8 {
+            return "field 'rollback_ppm' value ${value} is out of range (allowed for raft: 0)"
+        }
+        return "field 'rollback_ppm' value ${value} is out of range (allowed: 0..=1000000)"
+    }
+    if offset == 76u8 {
+        return "field 'client_interval_us' value ${value} is out of range (allowed: 0 or 100..=60000000)"
+    }
+    "config field at offset ${offset} value ${value} is out of range"
+}
