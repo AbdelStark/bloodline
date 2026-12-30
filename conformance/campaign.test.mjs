@@ -5,8 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   analyzeVacuityLog,
+  analyzeVeinVacuityLog,
   checkShrinkThresholds,
   checkVacuityTotals,
+  checkVeinVacuityTotals,
   formatSummaryMarkdown,
   parseCampaignArgs,
   runCampaign,
@@ -60,7 +62,12 @@ if (cmd === 'run') {
   const seeds = get('--seeds') || '1:10';
   const count = seeds.split(':')[1] || '10';
   if (bug) {
-    const viol = bug === 'vote-amnesia' ? { kind: 1, name: 'TwoLeaders' } : { kind: 4, name: 'CommittedEntryLost' };
+    const viol =
+      bug === 'vote-amnesia'
+        ? { kind: 1, name: 'TwoLeaders' }
+        : bug === 'issue-before-sync'
+          ? { kind: 7, name: 'IndexReused' }
+          : { kind: 4, name: 'CommittedEntryLost' };
     console.log(JSON.stringify({
       schema: 'bloodline.run/1',
       seeds: { start: '1', count, completed: '6' },
@@ -87,9 +94,17 @@ if (cmd === 'replay') {
     console.log(JSON.stringify({ schema: 'bloodline.run/1', failures: [plan.violation] }));
     process.exit(10);
   }
+  const protocol = get('--protocol') || 'raft';
   const profile = get('--profile') || 'default';
   const logPath = get('--log');
-  const recs = profile === 'calm'
+  const recs = protocol === 'vein'
+    ? [
+        { time_us: 100, kind: 13, node: 0, tag: 8, aux: 1 },
+        { time_us: 200, kind: 3, node: 0, tag: 0, aux: 1 },
+        { time_us: 300, kind: 13, node: 0, tag: 8, aux: 2 },
+        { time_us: 400, kind: 13, node: 0, tag: 9, aux: 3 },
+      ]
+    : profile === 'calm'
     ? [{ time_us: 100, kind: 13, node: 0, tag: 7, aux: 1 }]
     : [
         { time_us: 100, kind: 13, node: 0, tag: 1, aux: 1 },
@@ -107,12 +122,18 @@ if (cmd === 'replay') {
 if (cmd === 'shrink') {
   const bug = get('--bug');
   const out = get('--out');
-  const viol = bug === 'vote-amnesia' ? { kind: 1, name: 'TwoLeaders', event_index: 500 } : { kind: 4, name: 'CommittedEntryLost', event_index: 500 };
+  const viol =
+    bug === 'vote-amnesia'
+      ? { kind: 1, name: 'TwoLeaders', event_index: 500 }
+      : bug === 'issue-before-sync'
+        ? { kind: 7, name: 'IndexReused', event_index: 200 }
+        : { kind: 4, name: 'CommittedEntryLost', event_index: 500 };
+  const faults = bug === 'issue-before-sync' ? ['1', '2'] : ['1', '2', '3', '4', '5'];
   const plan = {
     schema: 'bloodline.plan/1',
     seed: get('--seed') || '6',
     config: 'AA',
-    faults: ['1', '2', '3', '4', '5'],
+    faults,
     violation: viol,
     minimal: true,
     runs: 50,
@@ -247,6 +268,61 @@ test('runCampaign fails vacuity check on an all-zero (calm) profile', async () =
     assert.ok(report.vacuity.missing.includes('truncations'));
     assert.ok(formatSummaryMarkdown(report).includes('FAIL'));
     assert.ok(markdown.includes('vacuity check failed'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('analyzeVeinVacuityLog detects stateful recovery after crash and stateless mode', () => {
+  const both = makeEventLog([
+    { time_us: 100, kind: 13, node: 0, tag: 8, aux: 1 },
+    { time_us: 200, kind: 3, node: 0, tag: 0, aux: 1 },
+    { time_us: 300, kind: 13, node: 0, tag: 8, aux: 2 },
+    { time_us: 400, kind: 13, node: 0, tag: 9, aux: 3 },
+  ]);
+  assert.deepEqual(analyzeVeinVacuityLog(both), { statefulAfterCrash: true, endedStateless: true });
+
+  const noCrash = makeEventLog([
+    { time_us: 100, kind: 13, node: 0, tag: 8, aux: 1 },
+    { time_us: 200, kind: 13, node: 0, tag: 8, aux: 2 },
+  ]);
+  assert.deepEqual(analyzeVeinVacuityLog(noCrash), { statefulAfterCrash: false, endedStateless: false });
+  assert.equal(checkVeinVacuityTotals({ statefulRuns: 50, statelessRuns: 100 }, 100).ok, false);
+  assert.equal(checkVeinVacuityTotals({ statefulRuns: 100, statelessRuns: 100 }, 100).ok, true);
+});
+
+test('runCampaign Vein passes on healthy run and fails when issue-before-sync is forced on', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'campaign-test-vein-'));
+  try {
+    const bin = makeFakeCli(dir);
+    const okOpts = parseCampaignArgs([
+      '--protocol', 'vein',
+      '--bin', bin,
+      '--seeds', '5',
+      '--workers', '2',
+      '--vacuity-seeds', '3',
+      '--vein-min-recoveries', '2',
+    ]);
+    const okRes = await runCampaign(okOpts);
+    assert.equal(okRes.report.ok, true);
+    assert.equal(okRes.report.vacuity.ok, true);
+    assert.equal(okRes.report.plantedBugs.length, 1);
+
+    const failDir = path.join(dir, 'vein-fail');
+    const bugOpts = parseCampaignArgs([
+      '--protocol', 'vein',
+      '--bin', bin,
+      '--seeds', '5',
+      '--workers', '2',
+      '--bug-override', 'issue-before-sync',
+      '--skip-vacuity',
+      '--skip-planted-bugs',
+      '--failure-dir', failDir,
+    ]);
+    const bugRes = await runCampaign(bugOpts);
+    assert.equal(bugRes.report.ok, false);
+    assert.ok(fs.existsSync(path.join(failDir, 'safety-1n-vein.json')));
+    assert.ok(fs.existsSync(path.join(failDir, 'safety-1n-vein-seed-6.log')));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

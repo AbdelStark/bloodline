@@ -22,6 +22,30 @@ export const DEFAULT_CONFIGS = Object.freeze([
   { nodes: 5, profile: 'storm' },
 ]);
 
+// RFC-0010#testing-strategy Vein campaign rates: crash 50%, lose 50%, tear 30%, rollback 20%.
+export const VEIN_CAMPAIGN_ARGS = Object.freeze([
+  '--protocol', 'vein',
+  '--nodes', '1',
+  '--profile', 'storm',
+  '--set', 'crash_ppm=500000',
+  '--set', 'disk_lose_ppm=500000',
+  '--set', 'disk_tear_ppm=300000',
+  '--set', 'rollback_ppm=200000',
+]);
+
+export const VEIN_PLANTED_BUG_CHECK = Object.freeze({
+  name: 'issue-before-sync',
+  protocol: 'vein',
+  detectProfile: 'default',
+  detectMaxSeeds: 1_000,
+  shrinkProfile: 'default',
+  shrinkSeed: '6',
+  shrinkExtraArgs: ['--nodes', '1', '--set', 'max_events=5000'],
+  expectedViolation: 'IndexReused',
+  maxFaults: 3,
+  maxRuns: 2_000,
+});
+
 // RFC-0008 OQ-2 settled thresholds (max_runs = 2,000, minimal = true).
 export const PLANTED_BUG_CHECKS = Object.freeze([
   {
@@ -83,10 +107,12 @@ export function parseConfigsArg(raw) {
 
 export function parseCampaignArgs(argv) {
   const opts = {
+    protocol: 'raft',
     bin: '',
     seeds: 10_000,
     workers: 4,
     vacuitySeeds: 20,
+    veinMinRecoveries: null,
     configs: DEFAULT_CONFIGS.map((c) => ({ ...c })),
     bugOverride: '',
     skipPlantedBugs: false,
@@ -101,7 +127,12 @@ export function parseCampaignArgs(argv) {
       if (i + 1 >= argv.length) throw new Error(`missing value for ${arg}`);
       return argv[++i];
     };
-    if (arg === '--bin') {
+    if (arg === '--protocol') {
+      opts.protocol = next();
+      if (!['raft', 'vein'].includes(opts.protocol)) {
+        throw new Error(`--protocol must be raft or vein, got ${opts.protocol}`);
+      }
+    } else if (arg === '--bin') {
       opts.bin = next();
     } else if (arg === '--seeds') {
       opts.seeds = Number(next());
@@ -117,6 +148,11 @@ export function parseCampaignArgs(argv) {
       opts.vacuitySeeds = Number(next());
       if (!Number.isInteger(opts.vacuitySeeds) || opts.vacuitySeeds < 1) {
         throw new Error(`--vacuity-seeds must be a positive integer, got ${opts.vacuitySeeds}`);
+      }
+    } else if (arg === '--vein-min-recoveries') {
+      opts.veinMinRecoveries = Number(next());
+      if (!Number.isInteger(opts.veinMinRecoveries) || opts.veinMinRecoveries < 1) {
+        throw new Error(`--vein-min-recoveries must be a positive integer, got ${opts.veinMinRecoveries}`);
       }
     } else if (arg === '--configs') {
       opts.configs = parseConfigsArg(next());
@@ -253,6 +289,49 @@ export function checkVacuityTotals(totals) {
   return { ok: missing.length === 0, missing };
 }
 
+/**
+ * Inspect a Vein binary RFC-0006 event log for stateful recovery after crash
+ * (`Crash` followed by `Observe(IndexIssued, tag=8)`) and stateless mode
+ * (`Observe(StatelessSigned, tag=9)`).
+ */
+export function analyzeVeinVacuityLog(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < LOG_HEADER_SIZE) {
+    throw new Error(`invalid event log length: ${buf ? buf.length : 0}`);
+  }
+  const bodyBytes = buf.length - LOG_HEADER_SIZE;
+  if (bodyBytes % LOG_RECORD_SIZE !== 0) {
+    throw new Error(`event log body is not a multiple of ${LOG_RECORD_SIZE} bytes`);
+  }
+  const count = bodyBytes / LOG_RECORD_SIZE;
+  let sawCrash = false;
+  let statefulAfterCrash = false;
+  let endedStateless = false;
+  for (let i = 0; i < count; i++) {
+    const off = LOG_HEADER_SIZE + i * LOG_RECORD_SIZE;
+    const kind = buf.readUInt8(off + 8);
+    const tag = buf.readUInt8(off + 11);
+    if (kind === 3) {
+      sawCrash = true;
+    } else if (kind === 13 && tag === 8 && sawCrash) {
+      statefulAfterCrash = true;
+    } else if (kind === 13 && tag === 9) {
+      endedStateless = true;
+    }
+  }
+  return { statefulAfterCrash, endedStateless };
+}
+
+export function checkVeinVacuityTotals(totals, minRequired) {
+  const missing = [];
+  if (totals.statefulRuns < minRequired) {
+    missing.push(`statefulRuns(${totals.statefulRuns} < ${minRequired})`);
+  }
+  if (totals.statelessRuns < minRequired) {
+    missing.push(`statelessRuns(${totals.statelessRuns} < ${minRequired})`);
+  }
+  return { ok: missing.length === 0, missing };
+}
+
 export function checkShrinkThresholds(plan, spec) {
   const errors = [];
   if (!plan || typeof plan !== 'object') {
@@ -299,7 +378,7 @@ export function formatSummaryMarkdown(report) {
   const lines = [];
   lines.push('## Safety campaign summary');
   lines.push('');
-  lines.push('### Raft safety runs');
+  lines.push('### Safety runs');
   lines.push('');
   lines.push('| Config | Seeds | Events | Failures | Elapsed | Status |');
   lines.push('|---|---:|---:|---:|---:|---|');
@@ -312,19 +391,29 @@ export function formatSummaryMarkdown(report) {
 
   if (report.vacuity) {
     const v = report.vacuity;
-    lines.push(`### RFC-0009 vacuity checks (${v.seeds} seeds on ${v.nodes}-node ${v.profile})`);
-    lines.push('');
-    lines.push('| Situation | Observed | Required | Status |');
-    lines.push('|---|---:|---:|---|');
-    lines.push(`| Leader change after crash | ${v.totals.leaderChangeAfterCrash} | >= 1 | ${v.totals.leaderChangeAfterCrash >= 1 ? 'PASS' : 'FAIL'} |`);
-    lines.push(`| Log truncation | ${v.totals.truncations} | >= 1 | ${v.totals.truncations >= 1 ? 'PASS' : 'FAIL'} |`);
-    lines.push(`| Served local read | ${v.totals.readsServed} | >= 1 | ${v.totals.readsServed >= 1 ? 'PASS' : 'FAIL'} |`);
-    lines.push(`| Withheld vote | ${v.totals.withheldVotes} | >= 1 | ${v.totals.withheldVotes >= 1 ? 'PASS' : 'FAIL'} |`);
-    lines.push('');
+    if (v.protocol === 'vein') {
+      lines.push(`### RFC-0010 Vein recovery vacuity checks (${v.seeds} seeds)`);
+      lines.push('');
+      lines.push('| Situation | Observed runs | Required | Status |');
+      lines.push('|---|---:|---:|---|');
+      lines.push(`| Recovered in stateful mode | ${v.totals.statefulRuns} | >= ${v.minRequired} | ${v.totals.statefulRuns >= v.minRequired ? 'PASS' : 'FAIL'} |`);
+      lines.push(`| Ended in stateless mode | ${v.totals.statelessRuns} | >= ${v.minRequired} | ${v.totals.statelessRuns >= v.minRequired ? 'PASS' : 'FAIL'} |`);
+      lines.push('');
+    } else {
+      lines.push(`### RFC-0009 vacuity checks (${v.seeds} seeds on ${v.nodes}-node ${v.profile})`);
+      lines.push('');
+      lines.push('| Situation | Observed | Required | Status |');
+      lines.push('|---|---:|---:|---|');
+      lines.push(`| Leader change after crash | ${v.totals.leaderChangeAfterCrash} | >= 1 | ${v.totals.leaderChangeAfterCrash >= 1 ? 'PASS' : 'FAIL'} |`);
+      lines.push(`| Log truncation | ${v.totals.truncations} | >= 1 | ${v.totals.truncations >= 1 ? 'PASS' : 'FAIL'} |`);
+      lines.push(`| Served local read | ${v.totals.readsServed} | >= 1 | ${v.totals.readsServed >= 1 ? 'PASS' : 'FAIL'} |`);
+      lines.push(`| Withheld vote | ${v.totals.withheldVotes} | >= 1 | ${v.totals.withheldVotes >= 1 ? 'PASS' : 'FAIL'} |`);
+      lines.push('');
+    }
   }
 
   if (report.plantedBugs.length > 0) {
-    lines.push('### Planted Raft bug detection and shrinking');
+    lines.push('### Planted bug detection and shrinking');
     lines.push('');
     lines.push('| Check | Detected seed | Shrunk faults | Runs | Minimal | Plan replay | Status |');
     lines.push('|---|---|---|---|---|---|---|');
@@ -348,7 +437,227 @@ export function formatSummaryMarkdown(report) {
   return lines.join('\n');
 }
 
+async function runVeinCampaign(opts) {
+  const report = {
+    ok: true,
+    safety: [],
+    vacuity: null,
+    plantedBugs: [],
+    errors: [],
+  };
+  const fail = (msg) => {
+    report.ok = false;
+    report.errors.push(msg);
+  };
+
+  // 1. Vein safety campaign at RFC-0010 rates (crash 50%, lose 50%, tear 30%, rollback 20%).
+  const runArgs = [
+    'run',
+    ...VEIN_CAMPAIGN_ARGS,
+    '--seeds', `1:${opts.seeds}`,
+    '--workers', String(opts.workers),
+    '--json',
+  ];
+  if (opts.bugOverride) {
+    runArgs.push('--bug', opts.bugOverride);
+  }
+  const res = await execCli(opts.bin, runArgs);
+  let parsed = null;
+  try {
+    parsed = parseJsonLine(res.stdout);
+  } catch (e) {
+    fail(`safety 1-node vein: exit=${res.code}, unparseable output: ${e.message}`);
+    report.safety.push({
+      nodes: 1,
+      profile: 'vein-rfc0010',
+      seeds: opts.seeds,
+      events: '0',
+      failures: 1,
+      elapsed_ms: res.elapsed_ms,
+      ok: false,
+    });
+  }
+  if (parsed) {
+    const failures = Array.isArray(parsed.failures) ? parsed.failures : [];
+    const ok = res.code === 0 && failures.length === 0;
+    report.safety.push({
+      nodes: 1,
+      profile: 'vein-rfc0010',
+      seeds: opts.seeds,
+      events: String(parsed.events || '0'),
+      failures: failures.length,
+      elapsed_ms: res.elapsed_ms,
+      ok,
+    });
+    if (!ok) {
+      const first = failures[0];
+      const detail = first
+        ? `seed=${first.seed} kind=${first.name} event_index=${first.event_index} trace_hash=${first.trace_hash}`
+        : `exit=${res.code}`;
+      fail(`safety 1-node vein failed (${detail})`);
+      if (opts.failureDir) {
+        ensureDir(opts.failureDir);
+        fs.writeFileSync(path.join(opts.failureDir, 'safety-1n-vein.json'), JSON.stringify(parsed, null, 2));
+        if (first) {
+          const replayArgs = [
+            'replay',
+            ...VEIN_CAMPAIGN_ARGS,
+            '--seed', String(first.seed),
+            '--log', path.join(opts.failureDir, `safety-1n-vein-seed-${first.seed}.log`),
+          ];
+          if (opts.bugOverride) replayArgs.push('--bug', opts.bugOverride);
+          await execCli(opts.bin, replayArgs);
+        }
+      }
+    }
+  }
+
+  // 2. Vein recovery vacuity checks (stateful recovery after crash + stateless mode).
+  if (!opts.skipVacuity) {
+    const minReq = opts.veinMinRecoveries ?? (opts.seeds >= 50_000 ? 1_000 : 100);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodline-vein-vac-'));
+    const totals = { statefulRuns: 0, statelessRuns: 0 };
+    let nextSeed = 1;
+    let replayErr = null;
+    try {
+      const workerCount = Math.min(opts.workers, opts.vacuitySeeds);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!replayErr) {
+            const s = nextSeed++;
+            if (s > opts.vacuitySeeds) break;
+            const logPath = path.join(tmpDir, `seed-${s}.log`);
+            const replayArgs = [
+              'replay',
+              ...VEIN_CAMPAIGN_ARGS,
+              '--set', 'max_events=2000',
+              '--seed', String(s),
+              '--log', logPath,
+            ];
+            if (opts.bugOverride) replayArgs.push('--bug', opts.bugOverride);
+            const r = await execCli(opts.bin, replayArgs);
+            if (r.code !== 0 && r.code !== 10) {
+              replayErr = `vein vacuity replay failed on seed ${s}: exit=${r.code}`;
+              return;
+            }
+            const c = analyzeVeinVacuityLog(fs.readFileSync(logPath));
+            if (c.statefulAfterCrash) totals.statefulRuns++;
+            if (c.endedStateless) totals.statelessRuns++;
+            fs.unlinkSync(logPath);
+          }
+        })
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    if (replayErr) fail(replayErr);
+    const verdict = checkVeinVacuityTotals(totals, minReq);
+    report.vacuity = {
+      protocol: 'vein',
+      nodes: 1,
+      profile: 'vein-rfc0010',
+      seeds: opts.vacuitySeeds,
+      minRequired: minReq,
+      totals,
+      ok: verdict.ok,
+      missing: verdict.missing,
+    };
+    if (!verdict.ok) {
+      fail(`vein vacuity check failed: ${verdict.missing.join(', ')}`);
+    }
+  }
+
+  // 3. Planted Vein bug (`issue-before-sync`) detection + shrink <= 3 faults + replay --plan.
+  if (!opts.skipPlantedBugs) {
+    const spec = VEIN_PLANTED_BUG_CHECK;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodline-vein-bug-'));
+    const entry = {
+      name: spec.name,
+      detectedSeed: null,
+      faults: null,
+      maxFaults: spec.maxFaults,
+      runs: null,
+      maxRuns: spec.maxRuns,
+      minimal: null,
+      replayOk: false,
+      ok: true,
+    };
+    try {
+      const detRes = await execCli(opts.bin, [
+        'run',
+        '--protocol', 'vein',
+        '--nodes', '1',
+        '--profile', spec.detectProfile,
+        '--bug', spec.name,
+        '--seeds', `1:${spec.detectMaxSeeds}`,
+        '--workers', String(opts.workers),
+        '--json',
+      ]);
+      const detData = parseJsonLine(detRes.stdout);
+      if (detRes.code !== 10 || !Array.isArray(detData.failures) || detData.failures.length === 0) {
+        entry.ok = false;
+        fail(`planted bug ${spec.name} was not detected within ${spec.detectMaxSeeds} seeds`);
+      } else {
+        entry.detectedSeed = String(detData.failures[0].seed);
+      }
+
+      const planPath = path.join(tmpDir, `${spec.name}.plan.json`);
+      const shrinkRes = await execCli(opts.bin, [
+        'shrink',
+        '--protocol', 'vein',
+        '--profile', spec.shrinkProfile,
+        '--bug', spec.name,
+        '--seed', spec.shrinkSeed,
+        ...spec.shrinkExtraArgs,
+        '--out', planPath,
+        '--json',
+      ]);
+      const plan = parseJsonLine(shrinkRes.stdout);
+      if (shrinkRes.code !== 10) {
+        entry.ok = false;
+        fail(`planted bug ${spec.name} shrink failed on seed ${spec.shrinkSeed}: exit=${shrinkRes.code}`);
+      } else {
+        entry.faults = Array.isArray(plan.faults) ? plan.faults.length : -1;
+        entry.runs = plan.runs;
+        entry.minimal = plan.minimal;
+        const verdict = checkShrinkThresholds(plan, spec);
+        if (!verdict.ok) {
+          entry.ok = false;
+          fail(`planted bug ${spec.name} threshold check failed: ${verdict.errors.join('; ')}`);
+        }
+        if (fs.existsSync(planPath)) {
+          const repRes = await execCli(opts.bin, ['replay', '--plan', planPath, '--json']);
+          if (repRes.code === 10) entry.replayOk = true;
+          else {
+            entry.ok = false;
+            fail(`planted bug ${spec.name} plan replay failed: exit=${repRes.code}`);
+          }
+        }
+      }
+      if (!entry.ok && opts.failureDir && fs.existsSync(planPath)) {
+        ensureDir(opts.failureDir);
+        fs.copyFileSync(planPath, path.join(opts.failureDir, `${spec.name}.plan.json`));
+      }
+    } catch (e) {
+      entry.ok = false;
+      fail(`planted bug ${spec.name} error: ${e.message}`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    report.plantedBugs.push(entry);
+  }
+
+  const md = formatSummaryMarkdown(report);
+  if (opts.summaryFile) {
+    fs.appendFileSync(opts.summaryFile, md + '\n');
+  }
+  return { report, markdown: md };
+}
+
 export async function runCampaign(opts) {
+  if (opts.protocol === 'vein') {
+    return runVeinCampaign(opts);
+  }
   const report = {
     ok: true,
     safety: [],
