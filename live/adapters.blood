@@ -1,0 +1,596 @@
+namespace bloodline_live
+
+/// Maximum number of cluster nodes supported by `bloodline.NodeId`.
+priv const MAX_NODES: u64 = 8u64
+
+/// Maximum number of persistent files per node supported by `bloodline.FileId`.
+priv const MAX_FILES: u64 = 4u64
+
+/// Maximum datagram payload length permitted by RFC-0001.
+priv const MAX_PAYLOAD_LEN: u64 = 65_535u64
+
+/// Host I/O error captured by `RealDisk` and surfaced by the live driver loop (RFC-0001, ERR-3).
+@derive(Eq, Show)
+pub struct LiveIoError {
+    path: str,
+    cause: str,
+}
+
+/// Formats a host I/O error with its file path and OS cause.
+pub fn LiveIoError.format(err: LiveIoError) -> str {
+    "${err.path}: ${err.cause}"
+}
+
+priv struct LiveDatagram {
+    from: u8,
+    to: u8,
+    payload: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LiveTimer {
+    node: u8,
+    timer_id: u8,
+    deadline_us: u64,
+}
+
+priv struct LiveState {
+    node_count: u8,
+    active_node: u8,
+    data_dir: str,
+    net_queue: Vec<LiveDatagram>,
+    net_head: u64,
+    timers: Vec<LiveTimer>,
+    boot_mono_ns: Vec<u64>,
+    disk_loaded: Vec<bool>,
+    disk_buffers: Vec<Vec<u8>>,
+    io_error: Option<LiveIoError>,
+}
+
+/// Shared handle to the live adapter runtime state for one in-process cluster.
+pub struct LiveHost {
+    st: std.sync.Shared<std.sync.Mutex<LiveState>>,
+}
+
+/// Returns the deterministic file path for `(node, file)` under `data_dir`.
+pub fn disk_file_path(data_dir: str, node: u8, file: u8) -> str {
+    "${data_dir}/node_${node}_file_${file}.bin"
+}
+
+priv fn disk_slot(node: u8, file: u8) -> u64 {
+    node.to_u64() * MAX_FILES + file.to_u64()
+}
+
+priv fn make_empty_state(node_count: u8, data_dir: str, now_ns: u64) -> LiveState {
+    let boot_mono_ns = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < MAX_NODES {
+        boot_mono_ns.push(now_ns)
+        i += 1u64
+    }
+    let disk_loaded = Vec.new<bool>()
+    let disk_buffers = Vec.new<Vec<u8>>()
+    let slots = MAX_NODES * MAX_FILES
+    let j: u64 = 0u64
+    while j < slots {
+        disk_loaded.push(false)
+        disk_buffers.push(Vec.new<u8>())
+        j += 1u64
+    }
+    LiveState {
+        node_count,
+        active_node: 0u8,
+        data_dir: data_dir.clone(),
+        net_queue: Vec.new<LiveDatagram>(),
+        net_head: 0u64,
+        timers: Vec.new<LiveTimer>(),
+        boot_mono_ns,
+        disk_loaded,
+        disk_buffers,
+        io_error: Option.None<LiveIoError>,
+    }
+}
+
+/// Creates a live loopback host backed by `data_dir` on the host filesystem.
+pub fn LiveHost.new(
+    node_count: u8,
+    data_dir: str,
+) -> LiveHost needs { std.sys.Fs, std.sys.Clock } fails { LiveIoError } {
+    assert node_count >= 1u8 && node_count <= 8u8
+    match try std.sys.Fs.make_dir_all(data_dir) {
+        .Ok(_) => {},
+        .Err(err) => {
+            fail LiveIoError {
+                path: data_dir.clone(),
+                cause: std.sys.IoKind.message(err.kind),
+            }
+        },
+    }
+    let now_ns = std.sys.Clock.now()
+    let st = std.sync.Shared.new(std.sync.Mutex.new(make_empty_state(node_count, data_dir, now_ns)))
+    LiveHost { st }
+}
+
+/// Clones the shared handle so it can be passed to multiple live layers and the driver loop.
+pub fn LiveHost.handle(host: LiveHost) -> LiveHost {
+    LiveHost { st: std.sync.Shared.share(host.st) }
+}
+
+/// Releases one shared handle to the live host runtime state.
+pub fn LiveHost.dispose(move host: LiveHost) {
+    std.sync.Shared.release_mutex<LiveState>(move host.st)
+}
+
+/// Returns the first recorded host I/O error (if any) without clearing it.
+pub fn LiveHost.peek_error(host: LiveHost) -> Option<LiveIoError> {
+    std.sync.Shared.with_mutex<LiveState, Option<LiveIoError>>(host.st) { st =>
+        match st.io_error {
+            .Some(e) => Option.Some(LiveIoError { path: e.path.clone(), cause: e.cause.clone() }),
+            .None => Option.None<LiveIoError>,
+        }
+    }
+}
+
+/// Fails if any `RealDisk` call recorded a host I/O error.
+priv fn check_io_error(host: LiveHost) fails { LiveIoError } {
+    match LiveHost.peek_error(host) {
+        .Some(e) => fail e,
+        .None => {},
+    }
+}
+
+/// Records the first host I/O error on `host` (subsequent errors keep the first one).
+priv fn record_io_error(host: LiveHost, path: str, err: std.sys.IoError) {
+    std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+        if st.io_error is .None {
+            st.io_error = Option.Some(LiveIoError {
+                path: path.clone(),
+                cause: std.sys.IoKind.message(err.kind),
+            })
+        }
+    }
+}
+
+/// Ensures the volatile disk buffer for `(node, file)` is loaded from durable disk storage.
+priv fn ensure_disk_loaded(host: LiveHost, node: u8, file: u8) needs { std.sys.Fs } {
+    let info = std.sync.Shared.with_mutex<LiveState, (bool, str)>(host.st) { st =>
+        let slot = disk_slot(node, file)
+        (st.disk_loaded[slot], disk_file_path(st.data_dir, node, file))
+    }
+    if info.0 {
+        return
+    }
+    let path = info.1
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(err) => {
+            record_io_error(host, path, err)
+            return
+        },
+    }
+    let loaded_bytes = if exists {
+        match try std.sys.Fs.read(path) {
+            .Ok(b) => b,
+            .Err(err) => {
+                record_io_error(host, path, err)
+                return
+            },
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+        let slot = disk_slot(node, file)
+        if !st.disk_loaded[slot] {
+            st.disk_buffers[slot] = loaded_bytes
+            st.disk_loaded[slot] = true
+        }
+    }
+}
+
+/// Boots every node `0..node_count`, clearing volatile disk buffers so recovery reads only durable files.
+pub fn LiveHost.boot_all(host: LiveHost) needs { bloodline.Protocol, std.sys.Clock } fails { LiveIoError } {
+    let count = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { mut st =>
+        let now_ns = std.sys.Clock.now()
+        let i: u64 = 0u64
+        while i < MAX_NODES {
+            st.boot_mono_ns[i] = now_ns
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < MAX_NODES * MAX_FILES {
+            st.disk_loaded[j] = false
+            st.disk_buffers[j] = Vec.new<u8>()
+            j += 1u64
+        }
+        st.node_count
+    }
+
+    let n: u8 = 0u8
+    while n < count {
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            st.active_node = n
+        }
+        match try bloodline.Protocol.boot(bloodline.NodeId(n)) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        check_io_error(host)?
+        n += 1u8
+    }
+}
+
+/// Shuts down every node (`Protocol.on_crash`) and clears in-memory queues, timers, and volatile disk buffers.
+pub fn LiveHost.shutdown_all(host: LiveHost) needs { bloodline.Protocol } {
+    let count = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.node_count }
+    let n: u8 = 0u8
+    while n < count {
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            st.active_node = n
+        }
+        bloodline.Protocol.on_crash(bloodline.NodeId(n))
+        n += 1u8
+    }
+    std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+        st.net_queue = Vec.new<LiveDatagram>()
+        st.net_head = 0u64
+        st.timers = Vec.new<LiveTimer>()
+        let j: u64 = 0u64
+        while j < MAX_NODES * MAX_FILES {
+            st.disk_loaded[j] = false
+            st.disk_buffers[j] = Vec.new<u8>()
+            j += 1u64
+        }
+    }
+}
+
+/// Multicasts a client request `(id, arg)` to every node in the cluster (RFC-0009 Rule 10).
+pub fn LiveHost.send_request(
+    host: LiveHost,
+    id: u32,
+    arg: u64,
+) needs { bloodline.Protocol } fails { LiveIoError } {
+    let count = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.node_count }
+    let n: u8 = 0u8
+    while n < count {
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            st.active_node = n
+        }
+        match try bloodline.Protocol.on_request(bloodline.NodeId(n), id, arg) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        check_io_error(host)?
+        n += 1u8
+    }
+}
+
+/// Delivers all currently queued in-process datagrams in FIFO order.
+pub fn LiveHost.drain_network(host: LiveHost) -> u64 needs { bloodline.Protocol } fails { LiveIoError } {
+    let delivered: u64 = 0u64
+    while true {
+        let next_msg = std.sync.Shared.with_mutex<LiveState, Option<LiveDatagram>>(host.st) { mut st =>
+            if st.net_head >= st.net_queue.len() {
+                if st.net_head > 0u64 {
+                    st.net_queue = Vec.new<LiveDatagram>()
+                    st.net_head = 0u64
+                }
+                Option.None<LiveDatagram>
+            } else {
+                let idx = st.net_head
+                st.net_head += 1u64
+                let src = st.net_queue[idx]
+                let copy = Vec.new<u8>()
+                let i: u64 = 0u64
+                while i < src.payload.len() {
+                    copy.push(src.payload[i])
+                    i += 1u64
+                }
+                Option.Some(LiveDatagram { from: src.from, to: src.to, payload: copy })
+            }
+        }
+        match next_msg {
+            .Some(m) => {
+                std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+                    st.active_node = m.to
+                }
+                match try bloodline.Protocol.on_message(
+                    bloodline.NodeId(m.to),
+                    bloodline.NodeId(m.from),
+                    m.payload,
+                ) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+                check_io_error(host)?
+                delivered += 1u64
+            },
+            .None => break,
+        }
+    }
+    delivered
+}
+
+/// Advances the live event loop by one step: delivers a queued datagram if any,
+/// otherwise sleeps until the earliest armed timer deadline and fires it.
+pub fn LiveHost.step(host: LiveHost) -> bool needs { bloodline.Protocol, std.sys.Clock } fails { LiveIoError } {
+    let maybe_msg = std.sync.Shared.with_mutex<LiveState, Option<LiveDatagram>>(host.st) { mut st =>
+        if st.net_head >= st.net_queue.len() {
+            if st.net_head > 0u64 {
+                st.net_queue = Vec.new<LiveDatagram>()
+                st.net_head = 0u64
+            }
+            Option.None<LiveDatagram>
+        } else {
+            let idx = st.net_head
+            st.net_head += 1u64
+            let src = st.net_queue[idx]
+            let copy = Vec.new<u8>()
+            let i: u64 = 0u64
+            while i < src.payload.len() {
+                copy.push(src.payload[i])
+                i += 1u64
+            }
+            Option.Some(LiveDatagram { from: src.from, to: src.to, payload: copy })
+        }
+    }
+    match maybe_msg {
+        .Some(m) => {
+            std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+                st.active_node = m.to
+            }
+            match try bloodline.Protocol.on_message(
+                bloodline.NodeId(m.to),
+                bloodline.NodeId(m.from),
+                m.payload,
+            ) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            check_io_error(host)?
+            return true
+        },
+        .None => {},
+    }
+
+    // Pop the earliest armed timer across all nodes.
+    let maybe_timer = std.sync.Shared.with_mutex<LiveState, Option<(LiveTimer, u64)>>(host.st) { mut st =>
+        if st.timers.len() == 0u64 {
+            Option.None<(LiveTimer, u64)>
+        } else {
+            let best_idx: u64 = 0u64
+            let i: u64 = 1u64
+            while i < st.timers.len() {
+                let cur = st.timers[i]
+                let best = st.timers[best_idx]
+                if cur.deadline_us < best.deadline_us
+                    || (cur.deadline_us == best.deadline_us && cur.node < best.node)
+                    || (cur.deadline_us == best.deadline_us && cur.node == best.node && cur.timer_id < best.timer_id)
+                {
+                    best_idx = i
+                }
+                i += 1u64
+            }
+            let chosen = st.timers[best_idx]
+            let last = st.timers.len() - 1u64
+            st.timers[best_idx] = st.timers[last]
+            match try st.timers.pop() {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            let boot_ns = st.boot_mono_ns[chosen.node.to_u64()]
+            Option.Some((chosen, boot_ns))
+        }
+    }
+
+    match maybe_timer {
+        .Some(pair) => {
+            let timer = pair.0
+            let boot_ns = pair.1
+            let now_ns = std.sys.Clock.now()
+            let now_us = if now_ns >= boot_ns { (now_ns - boot_ns) / 1_000u64 } else { 0u64 }
+            if timer.deadline_us > now_us {
+                let wait_us = timer.deadline_us - now_us
+                std.time.sleep(std.time.nanos(wait_us * 1_000u64))
+            }
+            std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+                st.active_node = timer.node
+            }
+            match try bloodline.Protocol.on_timer(
+                bloodline.NodeId(timer.node),
+                bloodline.TimerId(timer.timer_id),
+            ) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            check_io_error(host)?
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Live `Net` layer: in-process FIFO datagram delivery between nodes of one process (RFC-0001).
+pub layer LoopbackNet(host: LiveHost): bloodline.Net {
+    fn send(to: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let dst: u8 = to
+        assert payload.len() <= MAX_PAYLOAD_LEN
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            let src = st.active_node
+            assert dst != src
+            assert dst < st.node_count
+            let copy = Vec.new<u8>()
+            let i: u64 = 0u64
+            while i < payload.len() {
+                copy.push(payload[i])
+                i += 1u64
+            }
+            st.net_queue.push(LiveDatagram { from: src, to: dst, payload: copy })
+        }
+    }
+}
+
+/// Live `Disk` layer: one file per `(node, file)` under `data_dir`, synced with `std.os.SyncMode.Stable` (RFC-0001).
+pub layer RealDisk(host: LiveHost): bloodline.Disk needs { std.sys.Fs } {
+    fn write(file: bloodline.FileId, offset: u64, bytes: [u8]) fails { bloodline.Crash } {
+        let f: u8 = file
+        let node = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.active_node }
+        ensure_disk_loaded(host, node, f)
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            let slot = disk_slot(node, f)
+            let buf = std.mem.replace(mut st.disk_buffers[slot], Vec.new<u8>())
+            let end = offset + bytes.len()
+            if end > buf.len() {
+                buf.resize_u8(end, 0u8)
+            }
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                buf[offset + i] = bytes[i]
+                i += 1u64
+            }
+            st.disk_buffers[slot] = buf
+        }
+    }
+
+    fn fsync(file: bloodline.FileId) fails { bloodline.Crash } {
+        let f: u8 = file
+        let node = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.active_node }
+        ensure_disk_loaded(host, node, f)
+        let snap = std.sync.Shared.with_mutex<LiveState, (str, Vec<u8>)>(host.st) { st =>
+            let slot = disk_slot(node, f)
+            let src = st.disk_buffers[slot]
+            let copy = Vec.new<u8>()
+            let i: u64 = 0u64
+            while i < src.len() {
+                copy.push(src[i])
+                i += 1u64
+            }
+            (disk_file_path(st.data_dir, node, f), copy)
+        }
+        match try std.sys.Fs.write_durable(snap.0, snap.1, std.os.SyncMode.Stable) {
+            .Ok(_) => {},
+            .Err(err) => record_io_error(host, snap.0, err),
+        }
+    }
+
+    fn read(file: bloodline.FileId, offset: u64, len: u64) -> Vec<u8> {
+        let f: u8 = file
+        let node = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.active_node }
+        ensure_disk_loaded(host, node, f)
+        std.sync.Shared.with_mutex<LiveState, Vec<u8>>(host.st) { st =>
+            let slot = disk_slot(node, f)
+            let buf = st.disk_buffers[slot]
+            let out = Vec.new<u8>()
+            if offset >= buf.len() {
+                return out
+            }
+            let avail = buf.len() - offset
+            let take = if len < avail { len } else { avail }
+            let i: u64 = 0u64
+            while i < take {
+                out.push(buf[offset + i])
+                i += 1u64
+            }
+            out
+        }
+    }
+
+    fn size(file: bloodline.FileId) -> u64 {
+        let f: u8 = file
+        let node = std.sync.Shared.with_mutex<LiveState, u8>(host.st) { st => st.active_node }
+        ensure_disk_loaded(host, node, f)
+        std.sync.Shared.with_mutex<LiveState, u64>(host.st) { st =>
+            st.disk_buffers[disk_slot(node, f)].len()
+        }
+    }
+}
+
+/// Live `Clock` layer backed by `std.sys.Clock` with node-local timers (RFC-0001).
+pub layer RealClock(host: LiveHost): bloodline.Clock needs { std.sys.Clock } {
+    fn mono_us() -> u64 {
+        let now_ns = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<LiveState, u64>(host.st) { st =>
+            let boot_ns = st.boot_mono_ns[st.active_node.to_u64()]
+            if now_ns >= boot_ns { (now_ns - boot_ns) / 1_000u64 } else { 0u64 }
+        }
+    }
+
+    fn wall_us() -> u64 {
+        let ns = std.time.wall_ns()
+        if ns <= 0i64 { 0u64 } else { (ns / 1_000i64).to_u64() }
+    }
+
+    fn set_timer(timer: bloodline.TimerId, delay_us: u64) {
+        let tid: u8 = timer
+        let now_ns = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            let node = st.active_node
+            let boot_ns = st.boot_mono_ns[node.to_u64()]
+            let now_us = if now_ns >= boot_ns { (now_ns - boot_ns) / 1_000u64 } else { 0u64 }
+            let deadline_us = now_us + delay_us
+            let i: u64 = 0u64
+            while i < st.timers.len() {
+                if st.timers[i].node == node && st.timers[i].timer_id == tid {
+                    st.timers[i].deadline_us = deadline_us
+                    return
+                }
+                i += 1u64
+            }
+            st.timers.push(LiveTimer { node, timer_id: tid, deadline_us })
+        }
+    }
+
+    fn cancel_timer(timer: bloodline.TimerId) {
+        let tid: u8 = timer
+        std.sync.Shared.with_mutex<LiveState, ()>(host.st) { mut st =>
+            let node = st.active_node
+            let i: u64 = 0u64
+            while i < st.timers.len() {
+                if st.timers[i].node == node && st.timers[i].timer_id == tid {
+                    let last = st.timers.len() - 1u64
+                    st.timers[i] = st.timers[last]
+                    match try st.timers.pop() {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                    return
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Live `Rng` layer backed by `std.sys.Random` (RFC-0001).
+pub layer RealRng(): bloodline.Rng needs { std.sys.Random } {
+    fn next_u64() -> u64 {
+        let bytes = match try std.sys.Random.bytes(8u64) {
+            .Ok(b) => b,
+            .Err(_) => return 0u64,
+        }
+        if bytes.len() < 8u64 {
+            return 0u64
+        }
+        bytes[0].to_u64()
+            | (bytes[1].to_u64() << 8u64)
+            | (bytes[2].to_u64() << 16u64)
+            | (bytes[3].to_u64() << 24u64)
+            | (bytes[4].to_u64() << 32u64)
+            | (bytes[5].to_u64() << 40u64)
+            | (bytes[6].to_u64() << 48u64)
+            | (bytes[7].to_u64() << 56u64)
+    }
+
+    fn below(n: u64) -> u64 {
+        assert n >= 1u64 && n < 4_294_967_296u64
+        match try std.rand.below(n) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+    }
+}
+
+/// Live `Probe` layer: discards all protocol observations (RFC-0001).
+pub layer DiscardProbe(): bloodline.Probe {
+    fn emit(_o: bloodline.Observation) {}
+}

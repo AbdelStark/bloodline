@@ -4,4 +4,7 @@ Package {
     deps: [
         Dep { name: "bloodline", caps: [] }
     ]
+    test_deps: [
+        Dep { name: "bloodline_examples", caps: [] }
+    ]
 }
