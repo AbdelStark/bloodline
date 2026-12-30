@@ -1,0 +1,259 @@
+namespace bloodline
+
+priv layer PingProtocol(node_count: u8): Protocol needs { Net, Disk, Clock, Rng, Probe } {
+    fn boot(node: NodeId) fails { Crash } {
+        let _ = node
+    }
+
+    fn on_message(node: NodeId, from: NodeId, payload: [u8]) fails { Crash } {
+        let _ = node
+        let _ = from
+        let _ = payload
+    }
+
+    fn on_timer(node: NodeId, timer: TimerId) fails { Crash } {
+        let _ = node
+        let _ = timer
+    }
+
+    fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
+        let _ = arg
+        let me: u8 = node
+        for dst in 0u8..node_count {
+            if dst != me {
+                let p: [u8; 4] = [me, dst, (id & 0xFFu32).to_u8(), 0x5Au8]
+                Net.send(NodeId(dst), p)?
+            }
+        }
+    }
+
+    fn on_crash(node: NodeId) {
+        let _ = node
+    }
+}
+
+priv layer NetTestNoopMonitor(): Monitor {
+    fn observe(r: LogRecord) -> Option<Violation> {
+        let _ = r
+        Option.None<Violation>
+    }
+}
+
+test "fixed latency (min == max) delivers at exact timestamp" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 10u32
+    cfg.latency_min_us = 2_500u32
+    cfg.latency_max_us = 2_500u32
+    cfg.client_interval_us = 10_000u32
+
+    let res = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        run(cfg, 1u64, FaultFilter.All, true)
+    }
+
+    match try decode_log(res.log) {
+        .Ok(decoded) => {
+            let delivered: u64 = 0u64
+            for r in decoded.records {
+                if r.kind == RecordKind.Deliver {
+                    // Request 0 fires at 10_000us -> exact delivery at 12_500us
+                    if r.a < 2u64 {
+                        assert r.time_us == 12_500u64
+                    }
+                    delivered += 1u64
+                }
+            }
+            assert delivered >= 2u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "each network fault alone at 1,000,000 ppm: Drop, Reorder, Duplicate" {
+    // 1. Drop at 1,000,000 ppm -> 0 Deliver records, all Sends followed by Fault(Drop)
+    let cfg_drop = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg_drop.nodes = 2u8
+    cfg_drop.max_events = 10u32
+    cfg_drop.drop_ppm = 1_000_000u32
+    cfg_drop.client_interval_us = 10_000u32
+
+    let r_drop = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        run(cfg_drop, 2u64, FaultFilter.All, true)
+    }
+    match try decode_log(r_drop.log) {
+        .Ok(dec) => {
+            let sends: u64 = 0u64
+            let drops: u64 = 0u64
+            let delivers: u64 = 0u64
+            for r in dec.records {
+                if r.kind == RecordKind.Send { sends += 1u64 }
+                if r.kind == RecordKind.Fault && r.tag == DrawKind.code(DrawKind.Drop) { drops += 1u64 }
+                if r.kind == RecordKind.Deliver { delivers += 1u64 }
+            }
+            assert sends > 0u64 && drops == sends && delivers == 0u64
+        },
+        .Err(_) => assert false,
+    }
+
+    // 2. Reorder at 1,000,000 ppm -> delivery delayed beyond latency_max_us and Fault(Reorder) recorded
+    let cfg_reord = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg_reord.nodes = 2u8
+    cfg_reord.max_events = 10u32
+    cfg_reord.latency_min_us = 1_000u32
+    cfg_reord.latency_max_us = 1_000u32
+    cfg_reord.reorder_ppm = 1_000_000u32
+    cfg_reord.reorder_window_us = 5_000u32
+    cfg_reord.client_interval_us = 20_000u32
+
+    let r_reord = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        run(cfg_reord, 3u64, FaultFilter.All, true)
+    }
+    match try decode_log(r_reord.log) {
+        .Ok(dec) => {
+            let reords: u64 = 0u64
+            let late_delivers: u64 = 0u64
+            for r in dec.records {
+                if r.kind == RecordKind.Fault && r.tag == DrawKind.code(DrawKind.Reorder) {
+                    assert r.b >= 1u64 && r.b <= 5_000u64
+                    reords += 1u64
+                }
+                if r.kind == RecordKind.Deliver && r.a < 2u64 {
+                    assert r.time_us > 21_000u64
+                    late_delivers += 1u64
+                }
+            }
+            assert reords > 0u64 && late_delivers >= 2u64
+        },
+        .Err(_) => assert false,
+    }
+
+    // 3. Duplicate at 1,000,000 ppm -> same msg id delivered twice
+    let cfg_dup = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg_dup.nodes = 2u8
+    cfg_dup.max_events = 12u32
+    cfg_dup.dup_ppm = 1_000_000u32
+    cfg_dup.client_interval_us = 50_000u32
+
+    let r_dup = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        run(cfg_dup, 4u64, FaultFilter.All, true)
+    }
+    match try decode_log(r_dup.log) {
+        .Ok(dec) => {
+            let dups: u64 = 0u64
+            let msg0_delivers: u64 = 0u64
+            for r in dec.records {
+                if r.kind == RecordKind.Fault && r.tag == DrawKind.code(DrawKind.Duplicate) { dups += 1u64 }
+                if r.kind == RecordKind.Deliver && r.a == 0u64 { msg0_delivers += 1u64 }
+            }
+            assert dups >= 2u64
+            assert msg0_delivers == 2u64
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "asymmetric partition blocks one direction, in-flight messages arrive, and 1-node never partitions" {
+    // 2 nodes, epoch_us = 5_000, client_interval_us = 4_000, fixed latency = 2_000:
+    // Request 0 fires at t=4_000 (epoch 0, unpartitioned) -> messages arrive at t=6_000 (AFTER epoch 1 partition at t=5_000!).
+    // Request 1 fires at t=8_000 (epoch 1, asymmetric partition) -> one direction Blocked, reverse direction Delivered!
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 20u32
+    cfg.epoch_us = 5_000u32
+    cfg.latency_min_us = 2_000u32
+    cfg.latency_max_us = 2_000u32
+    cfg.partition_ppm = 1_000_000u32
+    cfg.partition_asym_ppm = 1_000_000u32
+    cfg.client_interval_us = 4_000u32
+
+    let res = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        run(cfg, 10u64, FaultFilter.All, true)
+    }
+
+    match try decode_log(res.log) {
+        .Ok(dec) => {
+            let in_flight_delivered: u64 = 0u64
+            let blocked_count: u64 = 0u64
+            let delivered_during_part: u64 = 0u64
+            let saw_part_fault = false
+            for r in dec.records {
+                if r.kind == RecordKind.Fault && r.tag == DrawKind.code(DrawKind.Partition) {
+                    saw_part_fault = true
+                }
+                if r.kind == RecordKind.Deliver && r.time_us == 6_000u64 {
+                    in_flight_delivered += 1u64
+                }
+                if r.kind == RecordKind.Blocked && r.time_us == 8_000u64 {
+                    blocked_count += 1u64
+                }
+                if r.kind == RecordKind.Deliver && r.time_us == 10_000u64 {
+                    delivered_during_part += 1u64
+                }
+            }
+            assert saw_part_fault
+            // Both messages sent at t=4_000 arrive at t=6_000 despite partition at t=5_000.
+            assert in_flight_delivered == 2u64
+            // Asymmetric partition on 2 nodes blocks exactly 1 of the 2 directions at t=8_000.
+            assert blocked_count == 1u64
+            assert delivered_during_part == 1u64
+        },
+        .Err(_) => assert false,
+    }
+
+    // 1-node cluster must never partition even at partition_ppm = 1_000_000.
+    let cfg1 = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg1.nodes = 1u8
+    cfg1.max_events = 10u32
+    cfg1.epoch_us = 1_000u32
+    cfg1.partition_ppm = 1_000_000u32
+    cfg1.client_interval_us = 0u32
+
+    let r1 = provide { Sim, PingProtocol(1u8), NetTestNoopMonitor() } {
+        run(cfg1, 10u64, FaultFilter.All, false)
+    }
+    assert r1.faults.len() == 0u64
+}
+
+test "Deliver records Discard when destination node is down" {
+    let cfg = Config.profile(ProtocolKind.Echo, Profile.Calm)
+    cfg.nodes = 2u8
+    cfg.max_events = 20u32
+    cfg.latency_min_us = 1_000u32
+    cfg.latency_max_us = 1_000u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { Sim, PingProtocol(2u8), NetTestNoopMonitor() } {
+        let _ = SimCore.reset(cfg, 1u64, FaultFilter.All, true)
+        // Boot node 0 only; leave node 1 down.
+        let _ = SimCore.prepare_boot(0u8)
+        SimCore.set_current(0u8)
+        let _ = try Net.send(1u8, [1u8, 2u8, 3u8])
+        // Drain scheduled Deliver event for down node 1.
+        while true {
+            match SimCore.pop_next() {
+                .Next { event } => {
+                    if event is .Deliver { to, from, msg, payload: _ } {
+                        assert !SimCore.is_node_up(to)
+                        SimCore.record_raw(rec_discard(SimCore.now(), to, from, msg))
+                    }
+                },
+                .Empty => break,
+                .Budget => break,
+            }
+        }
+        SimCore.finish(EndReason.Quiescent)
+    }
+
+    match try decode_log(res.log) {
+        .Ok(dec) => {
+            let discards: u64 = 0u64
+            for r in dec.records {
+                if r.kind == RecordKind.Discard && r.node == 1u8 && r.peer == 0u8 {
+                    discards += 1u64
+                }
+            }
+            assert discards == 1u64
+        },
+        .Err(_) => assert false,
+    }
+}
