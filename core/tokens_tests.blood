@@ -1,0 +1,113 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct FrameNetState {
+    should_crash: bool,
+    sent_count: u64,
+    last_to: NodeId,
+    last_len: u64,
+}
+
+priv layer FrameNet(st: std.sync.Shared<std.sync.Mutex<FrameNetState>>): Net {
+    fn send(to: NodeId, payload: [u8]) fails { Crash } {
+        let crashed = std.sync.Shared.with_mutex<FrameNetState, bool>(st) { mut s =>
+            if s.should_crash {
+                true
+            } else {
+                s.sent_count += 1u64
+                s.last_to = to
+                s.last_len = payload.len()
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 2u8, incarnation: 5u32 }
+        }
+    }
+}
+
+test "Lease acquire, monotonic renew, boundary valid_at, and release" {
+    let l = Lease.acquire(7u32, 1_000u64)
+    assert Lease.valid_at(l, 0u64)
+    assert Lease.valid_at(l, 999u64)
+    // Strictly false at exact expiry and beyond.
+    assert !Lease.valid_at(l, 1_000u64)
+    assert !Lease.valid_at(l, 1_001u64)
+
+    // Renew with a smaller expiry must not move expiry backwards.
+    Lease.renew(mut l, 500u64)
+    assert Lease.valid_at(l, 999u64)
+    assert !Lease.valid_at(l, 1_000u64)
+
+    // Renew with equal expiry keeps the same boundary.
+    Lease.renew(mut l, 1_000u64)
+    assert Lease.valid_at(l, 999u64)
+    assert !Lease.valid_at(l, 1_000u64)
+
+    // Renew with larger expiry extends validity.
+    Lease.renew(mut l, 2_500u64)
+    assert Lease.valid_at(l, 1_000u64)
+    assert Lease.valid_at(l, 2_499u64)
+    assert !Lease.valid_at(l, 2_500u64)
+
+    let term = Lease.release(move l)
+    assert term == 7u32
+}
+
+test "Frame.send transmits payload and Frame.discard drops without sending" {
+    let st = std.sync.Shared.new_mutex<FrameNetState>(FrameNetState {
+        should_crash: false,
+        sent_count: 0u64,
+        last_to: 0u8,
+        last_len: 0u64,
+    })
+
+    let payload = [10u8, 20u8, 30u8].to_vec()
+    let f1 = Frame.new(3u8, move payload)
+    let f2 = Frame.new(4u8, [99u8].to_vec())
+
+    provide { FrameNet(st) } {
+        let r = try Frame.send(move f1)
+        assert r is .Ok(_)
+    }
+    // Cleanup needs no services and cannot fail.
+    Frame.discard(move f2)
+
+    let snap = std.sync.Shared.with_mutex<FrameNetState, FrameNetState>(st) { mut s => s }
+    assert snap.sent_count == 1u64
+    assert snap.last_to == 3u8
+    assert snap.last_len == 3u64
+    std.sync.Shared.release_mutex<FrameNetState>(move st)
+}
+
+test "Frame.send propagates Crash and consumes the frame" {
+    let st = std.sync.Shared.new_mutex<FrameNetState>(FrameNetState {
+        should_crash: true,
+        sent_count: 0u64,
+        last_to: 0u8,
+        last_len: 0u64,
+    })
+
+    let f = Frame.new(1u8, [1u8, 2u8].to_vec())
+    let crashed = provide { FrameNet(st) } {
+        let r = try Frame.send(move f)
+        match r {
+            .Ok(_) => Option.None<Crash>,
+            .Err(c) => Option.Some(c),
+        }
+    }
+    assert crashed == Option.Some(Crash { node: 2u8, incarnation: 5u32 })
+
+    let snap = std.sync.Shared.with_mutex<FrameNetState, FrameNetState>(st) { mut s => s }
+    assert snap.sent_count == 0u64
+    std.sync.Shared.release_mutex<FrameNetState>(move st)
+}
+
+test "WalBatch begin, add, and discard work cleanly alongside Lease cleanup" {
+    let l = Lease.acquire(3u32, 500u64)
+    let b = WalBatch.begin()
+    WalBatch.add(mut b, [1u8, 2u8])
+    WalBatch.add(mut b, [3u8, 4u8, 5u8])
+    WalBatch.discard(move b)
+    assert Lease.release(move l) == 3u32
+}
