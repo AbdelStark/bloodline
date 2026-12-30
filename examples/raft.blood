@@ -703,6 +703,54 @@ priv fn merge_entries(
     did_wal
 }
 
+/// Compute the `majority`-th newest `sent_at` timestamp for lease renewal (Rule 8, `Step.lean:338`).
+priv fn compute_lease_base(rn: RaftNode, me: u8, node_count: u8, now: u64) -> Option<u64> {
+    let times = Vec.new<u64>()
+    times.push(now)
+    for p in 0u8..node_count {
+        if p != me {
+            if rn.ack_sent_at[p.to_u64()] is .Some(t) {
+                times.push(t)
+            }
+        }
+    }
+    let maj = majority_count(node_count)
+    if times.len() < maj {
+        return Option.None<u64>
+    }
+    // Descending insertion sort on <= 8 elements.
+    let i: u64 = 1u64
+    while i < times.len() {
+        let key = times[i]
+        let j = i
+        while j > 0u64 && times[j - 1u64] < key {
+            times[j] = times[j - 1u64]
+            j -= 1u64
+        }
+        times[j] = key
+        i += 1u64
+    }
+    Option.Some(times[maj - 1u64])
+}
+
+/// Acquire or renew `rn.lease` to expire after `base + lease_us` (`now <= base + lease_us`).
+priv fn acquire_or_renew_lease(mut rn: RaftNode, cand_exp_inclusive: u64) {
+    // `Lease.valid_at` checks `mono_us < expires_us`, so `+ 1` matches Lean's `now <= exp`.
+    let exp = cand_exp_inclusive + 1u64
+    let cur = std.mem.replace(mut rn.lease, Option.None<bloodline.Lease>)
+    let next_lease = match move cur {
+        .Some(l) => {
+            bloodline.Lease.renew(mut l, exp)
+            move l
+        },
+        .None => bloodline.Lease.acquire(rn.term, exp),
+    }
+    let prev = std.mem.replace(mut rn.lease, Option.Some(move next_lease))
+    if move prev is .Some(l) {
+        let _ = bloodline.Lease.release(move l)
+    }
+}
+
 priv fn handle_raft_request(
     mut rn: RaftNode,
     me: u8,
@@ -713,14 +761,21 @@ priv fn handle_raft_request(
     if rn.role != RaftRole.Leader {
         return
     }
+    let now = bloodline.Clock.mono_us()
     if (arg & 1u64) == 1u64 {
-        // Local lease reads land in #52.
+        // Rule 9: local lease read iff lease is valid and an entry of current term is committed.
+        let has_own_term_commit = rn.commit > 0u64 && term_at(rn.log, rn.commit) == rn.term
+        if has_valid_lease(rn, now) && has_own_term_commit {
+            bloodline.Probe.emit(bloodline.Observation.ReadServed {
+                id: req_id,
+                applied: rn.applied,
+            })
+        }
         return
     }
     if rn.log.len() >= RAFT_MAX_LOG_ENTRIES {
         return
     }
-    let now = bloodline.Clock.mono_us()
     let entry = RaftEntry { term: rn.term, id: req_id, arg }
     let new_idx = rn.log.len() + 1u64
     rn.log.push(entry)
@@ -827,6 +882,7 @@ priv fn handle_raft_message(
     mut rn: RaftNode,
     me: u8,
     node_count: u8,
+    lease_us: u64,
     from: bloodline.NodeId,
     payload: [u8],
 ) needs { bloodline.Net, bloodline.Disk, bloodline.Clock, bloodline.Rng, bloodline.Probe } fails { bloodline.Crash } {
@@ -1042,7 +1098,7 @@ priv fn handle_raft_message(
             }
             bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
         },
-        .AppendReply { term, ok, match_index, sent_at: _ } => {
+        .AppendReply { term, ok, match_index, sent_at } => {
             if term > rn.term {
                 let stepped_from_leader = step_down(mut rn, term)
                 let batch = bloodline.WalBatch.begin()
@@ -1062,6 +1118,14 @@ priv fn handle_raft_message(
                 return
             }
             let p_idx = from_u8.to_u64()
+            // Rule 8: update ack_sent_at and acquire/renew lease from majority sent_at.
+            rn.ack_sent_at[p_idx] = match rn.ack_sent_at[p_idx] {
+                .Some(prev) => Option.Some(if sent_at > prev { sent_at } else { prev }),
+                .None => Option.Some(sent_at),
+            }
+            if compute_lease_base(rn, me, node_count, now) is .Some(base) {
+                acquire_or_renew_lease(mut rn, base + lease_us)
+            }
             if ok {
                 let cur_matched = rn.matched[p_idx]
                 let new_matched = if match_index > cur_matched { match_index } else { cur_matched }
@@ -1101,7 +1165,108 @@ priv fn handle_raft_message(
     }
 }
 
-/// Raft reference protocol layer (RFC-0009; boot/recovery in #49, elections in #50, replication/leases in #51-#52).
+/// Internal Raft layer with configurable lease duration (for `2 * T_MIN` negative testing).
+priv layer RaftWithLease(node_count: u8, bug: RaftBug, lease_us: u64): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<Option<RaftNode>>>> = raft_slots_new()
+    defer raft_slots_free(move st)
+
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let _ = bug
+        let idx = node.to_u64()
+        let recovered = bloodline.Wal.open(0u8)?
+        let pers = replay_raft_wal(recovered.records)
+
+        let i: u64 = 0u64
+        while i < pers.log.len() {
+            let e = pers.log[i]
+            bloodline.Probe.emit(bloodline.Observation.EntryAppended {
+                term: e.term,
+                index: i + 1u64,
+                digest: raft_entry_digest(e),
+            })
+            i += 1u64
+        }
+
+        bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
+
+        let rn = RaftNode.from_recovered(recovered.wal, move pers)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+    }
+
+    fn on_message(node: bloodline.NodeId, from: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_message(mut rn, me, node_count, lease_us, from, payload)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
+
+    fn on_timer(node: bloodline.NodeId, timer_id: bloodline.TimerId) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_timer(mut rn, me, node_count, timer_id)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
+
+    fn on_request(node: bloodline.NodeId, id: u32, arg: u64) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_request(mut rn, me, node_count, id, arg)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
+
+    fn on_crash(node: bloodline.NodeId) {
+        let idx = node.to_u64()
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        if move got is .Some(rn) {
+            RaftNode.dispose(move rn)
+        }
+    }
+}
+
+/// Raft reference protocol layer (RFC-0009; Rules 1-14 with `RAFT_LEASE_US = 122_727`).
 pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
     bloodline.Net,
     bloodline.Disk,
@@ -1147,7 +1312,7 @@ pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
             std.mem.replace(mut slots[idx], Option.None<RaftNode>)
         }
         let .Some(rn) = move got else { return }
-        let res = try handle_raft_message(mut rn, me, node_count, from, payload)
+        let res = try handle_raft_message(mut rn, me, node_count, RAFT_LEASE_US, from, payload)
         std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
             let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
             if move old is .Some(prev) {
