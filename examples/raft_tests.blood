@@ -312,7 +312,7 @@ priv layer WithholdProbe(): bloodline.Protocol needs {
             std.mem.replace(mut slots[idx], Option.None<RaftNode>)
         }
         let .Some(rn) = move got else { return }
-        let res = try handle_raft_message(mut rn, me, 3u8, from, payload)
+        let res = try handle_raft_message(mut rn, me, 3u8, RAFT_LEASE_US, from, payload)
         std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
             let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
             if move old is .Some(prev) {
@@ -541,4 +541,88 @@ test "Raft 3-node replication, >16 entry catch-up, commit, and RequestAcked unde
         }
         assert res.violation is .None
     }
+}
+
+test "Raft leases serve local reads safely at +-100,000 ppm drift, while 2*T_MIN lease triggers StaleRead" {
+    // 1. Safe lease (RAFT_LEASE_US = 122,727 us) at max clock drift (100,000 ppm) + partitions:
+    // serves local reads with zero StaleRead violations.
+    let cfg_drift = bloodline.Config.profile(.Raft, .Default)
+    cfg_drift.nodes = 3u8
+    cfg_drift.clock_drift_ppm = 100_000u32
+    cfg_drift.partition_ppm = 400_000u32
+    cfg_drift.client_interval_us = 10_000u32
+    cfg_drift.max_events = 2_000u32
+
+    let reads_served: u64 = 0u64
+    for seed in 1u64..11u64 {
+        let res = provide { bloodline.Sim, Raft(cfg_drift.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(cfg_drift, seed, bloodline.FaultFilter.All, true)
+        }
+        assert res.violation is .None
+        let dec = match try bloodline.decode_log(res.log) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let i: u64 = 0u64
+        while i < dec.records.len() {
+            if dec.records[i].kind == bloodline.RecordKind.Observe && dec.records[i].tag == 7u8 {
+                reads_served += 1u64
+            }
+            i += 1u64
+        }
+    }
+    assert reads_served > 20u64
+
+    // 2. Negative TEST-2 check: overlong lease (2 * T_MIN = 300,000 us) triggers StaleRead!
+    let cfg_bad = bloodline.Config.profile(.Raft, .Storm)
+    cfg_bad.nodes = 3u8
+    cfg_bad.clock_drift_ppm = 100_000u32
+    cfg_bad.partition_ppm = 600_000u32
+    cfg_bad.client_interval_us = 5_000u32
+    cfg_bad.max_events = 3_000u32
+
+    let saw_stale_read = false
+    for seed in 1u64..40u64 {
+        let res = provide {
+            bloodline.Sim,
+            RaftWithLease(cfg_bad.nodes, RaftBug.None, 2u64 * RAFT_T_MIN_US),
+            bloodline.Builtin(bloodline.MonitorSet.raft()),
+        } {
+            bloodline.run(cfg_bad, seed, bloodline.FaultFilter.All, false)
+        }
+        if res.violation is .Some(v) {
+            if v.kind == bloodline.ViolationKind.StaleRead {
+                saw_stale_read = true
+                break
+            }
+        }
+    }
+    assert saw_stale_read
+}
+
+test "Raft default 3-node runs match Lean golden.tsv hashes byte for byte" {
+    let cfg = bloodline.Config.profile(.Raft, .Default)
+    cfg.nodes = 3u8
+    cfg.max_events = 5_000u32
+
+    let r7 = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 7u64, bloodline.FaultFilter.All, false)
+    }
+    assert r7.violation is .None
+    assert bloodline.hex64(r7.trace_hash) == "ec02a3003969c876"
+
+    let r8 = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 8u64, bloodline.FaultFilter.All, false)
+    }
+    assert r8.violation is .None
+    assert bloodline.hex64(r8.trace_hash) == "6e1f41f7e9894f9e"
+
+    let r9 = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 9u64, bloodline.FaultFilter.All, false)
+    }
+    assert r9.violation is .None
+    assert bloodline.hex64(r9.trace_hash) == "b70929b8d37e10f9"
 }
