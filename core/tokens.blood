@@ -23,11 +23,193 @@ pub fn WalBatch.discard(move b: WalBatch) {
 /// Written to disk, not yet durable.
 pub linear struct StagedBatch {
     priv end: u64,
+    priv dirty: bool,
 }
 
 /// Abandons a staged batch without syncing it to durable storage. Cannot fail.
 pub fn StagedBatch.abandon(move s: StagedBatch) {
-    let StagedBatch { end: _ } = move s
+    let StagedBatch { end: _, dirty: _ } = move s
+}
+
+/// Size of a WAL record header in bytes (RFC-0005: crc u32, len u32, incarnation u32, seq u64).
+pub const WAL_HEADER_SIZE: u64 = 20u64
+
+/// Maximum payload length per WAL record in bytes (RFC-0005).
+pub const WAL_MAX_PAYLOAD_LEN: u64 = 65_536u64
+
+/// Open write-ahead log handle state (RFC-0005#log-format).
+@derive(Copy, Eq, Show)
+pub struct Wal {
+    priv file: FileId,
+    priv end: u64,
+    priv seq: u64,
+    priv crc: u32,
+    priv incarnation: u32,
+}
+
+/// Result of `Wal.open`: initialized handle and recovered non-boot payloads (RFC-0005).
+@derive(Eq, Show)
+pub struct Recovered {
+    wal: Wal,
+    records: Vec<Vec<u8>>,
+}
+
+/// Return the current write offset at the end of `w`.
+pub fn Wal.end_offset(w: Wal) -> u64 {
+    w.end
+}
+
+/// Return the writer incarnation number of `w`.
+pub fn Wal.incarnation(w: Wal) -> u32 {
+    w.incarnation
+}
+
+priv fn wal_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn wal_push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn wal_read_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn wal_read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (bytes[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn wal_encode_record(prev_crc: u32, incarnation: u32, seq: u64, payload: [u8]) -> (Vec<u8>, u32) {
+    assert payload.len() <= WAL_MAX_PAYLOAD_LEN
+    let body = Vec.with_capacity(16u64 + payload.len())
+    wal_push_u32_le(mut body, payload.len().to_u32())
+    wal_push_u32_le(mut body, incarnation)
+    wal_push_u64_le(mut body, seq)
+    for b in payload {
+        body.push(b)
+    }
+    let crc = std.hash.crc32c_from(prev_crc, body)
+    let rec = Vec.with_capacity(WAL_HEADER_SIZE + payload.len())
+    wal_push_u32_le(mut rec, crc)
+    for b in body {
+        rec.push(b)
+    }
+    (rec, crc)
+}
+
+/// Scan `file` from offset 0, stop at the first invalid record, write and fsync the new
+/// incarnation's boot record, and return the open `Wal` plus recovered non-boot payloads (RFC-0005).
+pub fn Wal.open(file: FileId) -> Recovered needs { Disk } fails { Crash } {
+    let total_sz = Disk.size(file)
+    let img = Disk.read(file, 0u64, total_sz)
+    let img_len = img.len()
+
+    let off: u64 = 0u64
+    let expected_seq: u64 = 0u64
+    let prev_crc: u32 = 0u32
+    let prev_inc: u32 = 0u32
+    let records = Vec.new<Vec<u8>>()
+
+    while off + WAL_HEADER_SIZE <= img_len {
+        let stored_crc = wal_read_u32_le(img, off)
+        let plen = wal_read_u32_le(img, off + 4u64).to_u64()
+        let inc = wal_read_u32_le(img, off + 8u64)
+        let seq = wal_read_u64_le(img, off + 12u64)
+        let total = WAL_HEADER_SIZE + plen
+        if plen > WAL_MAX_PAYLOAD_LEN || off + total > img_len || seq != expected_seq || inc < prev_inc {
+            break
+        }
+        let body_len = 16u64 + plen
+        let body = Vec.with_capacity(body_len)
+        for i in 0u64..body_len {
+            body.push(img[off + 4u64 + i])
+        }
+        let computed = std.hash.crc32c_from(prev_crc, body)
+        if computed != stored_crc {
+            break
+        }
+        if plen > 0u64 {
+            let payload = Vec.with_capacity(plen)
+            for i in 0u64..plen {
+                payload.push(img[off + WAL_HEADER_SIZE + i])
+            }
+            records.push(payload)
+        }
+        off += total
+        expected_seq += 1u64
+        prev_crc = stored_crc
+        prev_inc = inc
+    }
+
+    let next_inc: u32 = if prev_inc == 0u32 { 1u32 } else { prev_inc + 1u32 }
+    let empty_payload = Vec.new<u8>()
+    let (boot_rec, boot_crc) = wal_encode_record(prev_crc, next_inc, expected_seq, empty_payload)
+    Disk.write(file, off, boot_rec)?
+    Disk.fsync(file)?
+
+    let wal = Wal {
+        file,
+        end: off + boot_rec.len(),
+        seq: expected_seq + 1u64,
+        crc: boot_crc,
+        incarnation: next_inc,
+    }
+    Recovered { wal, records }
+}
+
+/// Encodes all records of `b` into one contiguous buffer and issues a single `Disk.write`
+/// without syncing (RFC-0005#tokens). An empty batch performs no disk operation.
+pub fn WalBatch.stage(move b: WalBatch, mut w: Wal) -> StagedBatch needs { Disk } fails { Crash } {
+    let WalBatch { records } = move b
+    if records.len() == 0u64 {
+        return StagedBatch { end: w.end, dirty: false }
+    }
+    let buf = Vec.new<u8>()
+    let next_end = w.end
+    let next_seq = w.seq
+    let next_crc = w.crc
+    for payload in records {
+        let (rec, crc) = wal_encode_record(next_crc, w.incarnation, next_seq, payload)
+        for byte in rec {
+            buf.push(byte)
+        }
+        next_end += rec.len()
+        next_seq += 1u64
+        next_crc = crc
+    }
+    Disk.write(w.file, w.end, buf)?
+    w.end = next_end
+    w.seq = next_seq
+    w.crc = next_crc
+    StagedBatch { end: w.end, dirty: true }
+}
+
+/// Makes a staged batch durable via `Disk.fsync`, consuming it on both success and `Crash`.
+pub fn StagedBatch.sync(move s: StagedBatch, w: Wal) needs { Disk } fails { Crash } {
+    let StagedBatch { end: _, dirty } = move s
+    if dirty {
+        Disk.fsync(w.file)?
+    }
+}
+
+/// Writes and syncs `b` in one `Disk.write` + `Disk.fsync`, consuming `b` on both success and `Crash`.
+/// An empty batch performs no disk operation.
+pub fn WalBatch.commit(move b: WalBatch, mut w: Wal) needs { Disk } fails { Crash } {
+    let s = WalBatch.stage(move b, mut w)?
+    StagedBatch.sync(move s, w)?
 }
 
 /// Leadership held until `expires_us` on the local monotonic clock.
@@ -91,7 +273,7 @@ test "WalBatch buffers records before discard and StagedBatch.abandon consumes w
     assert b.records[1].len() == 3u64
     WalBatch.discard(move b)
 
-    let s = StagedBatch { end: 128u64 }
+    let s = StagedBatch { end: 128u64, dirty: true }
     assert s.end == 128u64
     StagedBatch.abandon(move s)
 }

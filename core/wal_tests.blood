@@ -1,0 +1,318 @@
+namespace bloodline
+
+priv struct WalDiskState {
+    file: SimFile,
+    ord: u64,
+    writes: u64,
+    fsyncs: u64,
+    crash_at_op: u64,
+    ops: u64,
+    dead: bool,
+}
+
+priv fn WalDiskState.new(crash_at_op: u64) -> WalDiskState {
+    WalDiskState {
+        file: SimFile.new(),
+        ord: 0u64,
+        writes: 0u64,
+        fsyncs: 0u64,
+        crash_at_op,
+        ops: 0u64,
+        dead: false,
+    }
+}
+
+priv fn WalDiskState.hit_crash(mut s: WalDiskState) -> bool {
+    if s.dead {
+        return true
+    }
+    if s.ops == s.crash_at_op {
+        s.dead = true
+        return true
+    }
+    s.ops += 1u64
+    false
+}
+
+priv layer WalMockDisk(st: std.sync.Shared<std.sync.Mutex<WalDiskState>>): Disk {
+    fn write(file: FileId, offset: u64, bytes: [u8]) fails { Crash } {
+        let _ = file
+        let crashed = std.sync.Shared.with_mutex<WalDiskState, bool>(st) { mut s =>
+            if WalDiskState.hit_crash(mut s) {
+                true
+            } else {
+                s.ord = SimFile.write(mut s.file, s.ord, offset, bytes)
+                s.writes += 1u64
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn fsync(file: FileId) fails { Crash } {
+        let _ = file
+        let crashed = std.sync.Shared.with_mutex<WalDiskState, bool>(st) { mut s =>
+            if WalDiskState.hit_crash(mut s) {
+                true
+            } else {
+                SimFile.fsync(mut s.file, false)
+                s.fsyncs += 1u64
+                false
+            }
+        }
+        if crashed {
+            fail Crash { node: 0u8, incarnation: 1u32 }
+        }
+    }
+
+    fn read(file: FileId, offset: u64, len: u64) -> Vec<u8> {
+        let _ = file
+        std.sync.Shared.with_mutex<WalDiskState, Vec<u8>>(st) { mut s =>
+            SimFile.read(s.file, offset, len)
+        }
+    }
+
+    fn size(file: FileId) -> u64 {
+        let _ = file
+        std.sync.Shared.with_mutex<WalDiskState, u64>(st) { mut s =>
+            SimFile.size(s.file)
+        }
+    }
+}
+
+priv fn is_prefix_records(prefix: [Vec<u8>], full: [Vec<u8>]) -> bool {
+    if prefix.len() > full.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wal_disk_free(move st: std.sync.Shared<std.sync.Mutex<WalDiskState>>) {
+    std.sync.Shared.release_mutex<WalDiskState>(move st)
+}
+
+test "CRC-32C check value and empty WalBatch performs zero disk operations" {
+    let check_bytes: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert std.hash.crc32c_from(0u32, check_bytes) == 3808858755u32
+
+    let st = std.sync.Shared.new_mutex<WalDiskState>(WalDiskState.new(999u64))
+    defer wal_disk_free(move st)
+    provide { WalMockDisk(st) } {
+        let rec = Wal.open(0u8)?
+        assert rec.records.len() == 0u64
+        assert Wal.incarnation(rec.wal) == 1u32
+        assert Wal.end_offset(rec.wal) == WAL_HEADER_SIZE
+
+        let (w_before, f_before) = std.sync.Shared.with_mutex<WalDiskState, (u64, u64)>(st) { mut s => (s.writes, s.fsyncs) }
+        let b_empty = WalBatch.begin()
+        WalBatch.commit(move b_empty, mut rec.wal)?
+        let (w_after, f_after) = std.sync.Shared.with_mutex<WalDiskState, (u64, u64)>(st) { mut s => (s.writes, s.fsyncs) }
+        assert w_after == w_before
+        assert f_after == f_before
+    }
+}
+
+test "RFC-0005 A, B, C torn-record scenario rejects intact B after C overwrites A" {
+    let st = std.sync.Shared.new_mutex<WalDiskState>(WalDiskState.new(999u64))
+    defer wal_disk_free(move st)
+    let payload_a = Vec.filled(600u64, 0x41u8)
+    let payload_b = [0x42u8, 0x42u8, 0x42u8, 0x42u8].to_vec()
+    let payload_c = Vec.filled(580u64, 0x43u8)
+
+    provide { WalMockDisk(st) } {
+        let r0 = Wal.open(0u8)?
+        let b_a = WalBatch.begin()
+        WalBatch.add(mut b_a, payload_a)
+        let s_a = WalBatch.stage(move b_a, mut r0.wal)?
+        StagedBatch.abandon(move s_a)
+
+        let b_b = WalBatch.begin()
+        WalBatch.add(mut b_b, payload_b)
+        let s_b = WalBatch.stage(move b_b, mut r0.wal)?
+        StagedBatch.abandon(move s_b)
+    }
+
+    // Crash: tear A's first fragment to 10 bytes, lose A's second fragment, keep B intact.
+    std.sync.Shared.with_mutex<WalDiskState, ()>(st) { mut s =>
+        assert s.file.pending.len() == 3u64
+        SimFile.crash_with_fates(mut s.file, [
+            FragmentFate.Tear { prefix_len: 10u64 },
+            FragmentFate.Lose,
+            FragmentFate.Keep,
+        ])
+    }
+
+    provide { WalMockDisk(st) } {
+        // Reopen stops before A (returns []), syncs incarnation 2 boot record at [20..40).
+        let r1 = Wal.open(0u8)?
+        assert r1.records.len() == 0u64
+        assert Wal.incarnation(r1.wal) == 2u32
+        assert Wal.end_offset(r1.wal) == 40u64
+
+        // Commit C (580B payload = 600B record at [40..640)) right up to intact B at [640..664).
+        let b_c = WalBatch.begin()
+        WalBatch.add(mut b_c, payload_c)
+        WalBatch.commit(move b_c, mut r1.wal)?
+        assert Wal.end_offset(r1.wal) == 640u64
+
+        // B is physically intact on disk (file size 664), yet reopen stops at 640 and rejects B.
+        assert Disk.size(0u8) == 664u64
+        let r2 = Wal.open(0u8)?
+        assert r2.records.len() == 1u64
+        assert r2.records[0] == payload_c
+        assert Wal.incarnation(r2.wal) == 3u32
+    }
+}
+
+test "exhaustive WAL-1 and WAL-2 across crash points and fragment fates for up to 3 records" {
+    let r0 = [0x10u8, 0x11u8, 0x12u8, 0x13u8].to_vec()
+    let r1 = [0x20u8, 0x21u8, 0x22u8, 0x23u8].to_vec()
+    let r2 = [0x30u8, 0x31u8, 0x32u8, 0x33u8].to_vec()
+    let all_written: [Vec<u8>; 3] = [r0.clone(), r1.clone(), r2.clone()]
+    let committed: [Vec<u8>; 1] = [r0.clone()]
+
+    let fates: [FragmentFate; 4] = [
+        FragmentFate.Keep,
+        FragmentFate.Lose,
+        FragmentFate.Tear { prefix_len: 1u64 },
+        FragmentFate.Tear { prefix_len: 12u64 },
+    ]
+    let checked: u64 = 0u64
+
+    for fa in fates {
+        for fb in fates {
+            let st = std.sync.Shared.new_mutex<WalDiskState>(WalDiskState.new(999u64))
+            defer wal_disk_free(move st)
+            provide { WalMockDisk(st) } {
+                let rec0 = Wal.open(0u8)?
+                let b0 = WalBatch.begin()
+                WalBatch.add(mut b0, r0)
+                WalBatch.commit(move b0, mut rec0.wal)?
+
+                // Stage R1 and R2 separately so there are 2 pending fragments.
+                let b1 = WalBatch.begin()
+                WalBatch.add(mut b1, r1)
+                let s1 = WalBatch.stage(move b1, mut rec0.wal)?
+                StagedBatch.abandon(move s1)
+
+                let b2 = WalBatch.begin()
+                WalBatch.add(mut b2, r2)
+                let s2 = WalBatch.stage(move b2, mut rec0.wal)?
+                StagedBatch.abandon(move s2)
+            }
+
+            std.sync.Shared.with_mutex<WalDiskState, ()>(st) { mut s =>
+                SimFile.crash_with_fates(mut s.file, [fa, fb])
+            }
+
+            provide { WalMockDisk(st) } {
+                let reopened = Wal.open(0u8)?
+                assert is_prefix_records(reopened.records, all_written)
+                assert is_prefix_records(committed, reopened.records)
+            }
+            checked += 1u64
+        }
+    }
+    assert checked == 16u64
+
+    // Also crash at every operation index during open (op 0=write, 1=fsync) and commit (op 2=write, 3=fsync).
+    for crash_op in 0u64..4u64 {
+        let st = std.sync.Shared.new_mutex<WalDiskState>(WalDiskState.new(crash_op))
+        defer wal_disk_free(move st)
+        provide { WalMockDisk(st) } {
+            if crash_op < 2u64 {
+                let res = try Wal.open(0u8)
+                assert res is .Err(_)
+            } else {
+                let rec0 = Wal.open(0u8)?
+                let b0 = WalBatch.begin()
+                WalBatch.add(mut b0, r0)
+                let res = try WalBatch.commit(move b0, mut rec0.wal)
+                assert res is .Err(_)
+            }
+        }
+        // Reset crash trigger and reopen: must succeed cleanly and satisfy WAL-1.
+        std.sync.Shared.with_mutex<WalDiskState, ()>(st) { mut s =>
+            let _ = SimFile.crash_keyed(mut s.file, 99u64 + crash_op, FaultFilter.All, 0u8, 500_000u32, 500_000u32)
+            s.dead = false
+            s.crash_at_op = 999u64
+        }
+        provide { WalMockDisk(st) } {
+            let reopened = Wal.open(0u8)?
+            assert is_prefix_records(reopened.records, committed)
+        }
+    }
+}
+
+test "WAL-1, WAL-2, and WAL-3 hold across 10,000 deterministic append/crash/reopen sequences" {
+    let st = std.sync.Shared.new_mutex<WalDiskState>(WalDiskState.new(1_000_000_000u64))
+    defer wal_disk_free(move st)
+    let model_committed = Vec.new<Vec<u8>>()
+    let model_all = Vec.new<Vec<u8>>()
+    let reopens: u64 = 0u64
+
+    let cur_wal = provide { WalMockDisk(st) } {
+        let r = Wal.open(0u8)?
+        r.wal
+    }
+
+    for step in 0u64..10_000u64 {
+        let action = below(draw(555u64, step, 0u64), 10u64)
+        if action < 5u64 {
+            // Commit a batch of 1..2 short records.
+            let cnt = 1u64 + below(draw(555u64, step, 1u64), 2u64)
+            let b = WalBatch.begin()
+            for j in 0u64..cnt {
+                let b0 = (step & 0xFFu64).to_u8()
+                let b1 = ((step >> 8u64) & 0xFFu64).to_u8()
+                let b2 = j.to_u8()
+                let payload = [b0, b1, b2].to_vec()
+                WalBatch.add(mut b, payload)
+                model_all.push(payload)
+            }
+            provide { WalMockDisk(st) } {
+                WalBatch.commit(move b, mut cur_wal)?
+            }
+            // fsync inside commit makes all prior staged records durable too.
+            while model_committed.len() < model_all.len() {
+                model_committed.push(model_all[model_committed.len()].clone())
+            }
+        } else if action < 8u64 {
+            // Stage without syncing (may be kept, torn, or lost on crash).
+            let payload = [(step & 0xFFu64).to_u8(), 0xEEu8].to_vec()
+            let b = WalBatch.begin()
+            WalBatch.add(mut b, payload)
+            model_all.push(payload)
+            provide { WalMockDisk(st) } {
+                let s = WalBatch.stage(move b, mut cur_wal)?
+                StagedBatch.abandon(move s)
+            }
+        } else {
+            // Crash with keyed fates and reopen; verify WAL-1 and WAL-2, then sync model to recovered prefix.
+            std.sync.Shared.with_mutex<WalDiskState, ()>(st) { mut s =>
+                let _ = SimFile.crash_keyed(mut s.file, 555u64 + step, FaultFilter.All, 0u8, 400_000u32, 400_000u32)
+            }
+            let reopened = provide { WalMockDisk(st) } {
+                Wal.open(0u8)?
+            }
+            assert is_prefix_records(reopened.records, model_all)
+            assert is_prefix_records(model_committed, reopened.records)
+            cur_wal = reopened.wal
+            model_committed = Vec.new<Vec<u8>>()
+            model_all = Vec.new<Vec<u8>>()
+            for rec in reopened.records {
+                model_committed.push(rec.clone())
+                model_all.push(rec.clone())
+            }
+            reopens += 1u64
+        }
+    }
+    assert reopens > 1_500u64
+}
