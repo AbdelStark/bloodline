@@ -312,7 +312,7 @@ priv layer WithholdProbe(): bloodline.Protocol needs {
             std.mem.replace(mut slots[idx], Option.None<RaftNode>)
         }
         let .Some(rn) = move got else { return }
-        let res = try handle_raft_message(mut rn, me, 3u8, RAFT_LEASE_US, from, payload)
+        let res = try handle_raft_message(mut rn, me, 3u8, RaftBug.None, RAFT_LEASE_US, from, payload)
         std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
             let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
             if move old is .Some(prev) {
@@ -625,4 +625,162 @@ test "Raft default 3-node runs match Lean golden.tsv hashes byte for byte" {
     }
     assert r9.violation is .None
     assert bloodline.hex64(r9.trace_hash) == "b70929b8d37e10f9"
+}
+
+test "Raft VoteAmnesia and AckBeforeFsync golden failing seeds match Lean hashes and pass with bug=none" {
+    // 1. VoteAmnesia golden failing seeds (storm, 3 nodes, max_events=5000) -> TwoLeaders (kind 1).
+    let cfg_va = bloodline.Config.profile(.Raft, .Storm)
+    cfg_va.nodes = 3u8
+    cfg_va.max_events = 5_000u32
+    cfg_va.bug = 1u8
+
+    let va274 = match try run_protocol(cfg_va, 274u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match va274.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.TwoLeaders,
+        .None => assert false,
+    }
+    assert bloodline.hex64(va274.trace_hash) == "e135fa216fd46be8"
+
+    let va1179 = match try run_protocol(cfg_va, 1179u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match va1179.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.TwoLeaders,
+        .None => assert false,
+    }
+    assert bloodline.hex64(va1179.trace_hash) == "76736c43aa8fe319"
+
+    // Same seeds pass cleanly with bug = 0 (None).
+    cfg_va.bug = 0u8
+    let clean274 = match try run_protocol(cfg_va, 274u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean274.violation is .None
+    let clean1179 = match try run_protocol(cfg_va, 1179u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean1179.violation is .None
+
+    // 2. AckBeforeFsync golden failing seeds (storm, 3 nodes, max_events=5000) -> CommittedEntryLost (kind 4).
+    let cfg_ab = bloodline.Config.profile(.Raft, .Storm)
+    cfg_ab.nodes = 3u8
+    cfg_ab.max_events = 5_000u32
+    cfg_ab.bug = 2u8
+
+    let ab5 = match try run_protocol(cfg_ab, 5u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match ab5.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.CommittedEntryLost,
+        .None => assert false,
+    }
+    assert bloodline.hex64(ab5.trace_hash) == "e5c68968031df7b4"
+
+    let ab6 = match try run_protocol(cfg_ab, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match ab6.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.CommittedEntryLost,
+        .None => assert false,
+    }
+    assert bloodline.hex64(ab6.trace_hash) == "609862072ca2d29b"
+
+    // Same seeds pass cleanly with bug = 0 (None).
+    cfg_ab.bug = 0u8
+    let clean5 = match try run_protocol(cfg_ab, 5u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean5.violation is .None
+    let clean6 = match try run_protocol(cfg_ab, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean6.violation is .None
+}
+
+test "Raft bug modes catch violations on default profile golden seeds and pass when clean" {
+    // 1. VoteAmnesia on default profile (3 nodes, max_events=20000): seed 26 -> TwoLeaders.
+    let cfg_va = bloodline.Config.profile(.Raft, .Default)
+    cfg_va.bug = 1u8
+    let va26 = match try run_protocol(cfg_va, 26u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match va26.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.TwoLeaders,
+        .None => assert false,
+    }
+    assert bloodline.hex64(va26.trace_hash) == "4633722b88f44658"
+
+    cfg_va.bug = 0u8
+    let clean26 = match try run_protocol(cfg_va, 26u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean26.violation is .None
+
+    // 2. AckBeforeFsync on default profile (3 nodes, max_events=20000): seed 6 -> CommittedEntryLost.
+    let cfg_ab = bloodline.Config.profile(.Raft, .Default)
+    cfg_ab.bug = 2u8
+    let ab6 = match try run_protocol(cfg_ab, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    match ab6.violation {
+        .Some(v) => assert v.kind == bloodline.ViolationKind.CommittedEntryLost,
+        .None => assert false,
+    }
+    assert bloodline.hex64(ab6.trace_hash) == "bc3147a54060623b"
+
+    cfg_ab.bug = 0u8
+    let clean6 = match try run_protocol(cfg_ab, 6u64, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert clean6.violation is .None
 }

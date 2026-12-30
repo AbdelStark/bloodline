@@ -573,9 +573,11 @@ pub fn format_run_text(cfg: bloodline.Config, summary: CampaignSummary, elapsed_
 pub fn execute_run(args: [str]) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
     let opts = parse_run_args(args)?
     // Fail fast if protocol is not yet bundled in bloodline_examples.
-    if opts.cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo) {
+    if opts.cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo)
+        && opts.cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Raft)
+    {
         fail CliError.InvalidConfig {
-            message: "protocol code ${opts.cfg.protocol} is not available yet (supported: echo)",
+            message: "protocol code ${opts.cfg.protocol} is not available yet (supported: raft, echo)",
         }
     }
 
