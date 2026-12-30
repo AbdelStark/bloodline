@@ -479,7 +479,58 @@ export function formatDivergenceReport(key, diff, { nameA = 'lean', nameB = 'nat
 }
 
 /**
- * Execute one engine (`lean` or `native`) for a single run and return its raw log Buffer.
+ * Format a concise Markdown summary for `$GITHUB_STEP_SUMMARY` (RFC-0016, 05-observability.md).
+ */
+export function formatMarkdownSummary(summary, { engines, modeLabel, elapsedMs }) {
+  const status = summary.failures.length === 0 ? 'PASS' : 'FAIL';
+  const lines = [
+    `### Conformance (${modeLabel})`,
+    '',
+    '| Metric | Value |',
+    '| --- | --- |',
+    `| Status | **${status}** |`,
+    `| Engines | \`${engines.join(', ')}\` |`,
+    `| Runs matched | ${summary.passed} / ${summary.total} |`,
+    `| Failures | ${summary.failures.length} |`,
+    `| Wall time | ${elapsedMs} ms |`,
+    '',
+  ];
+  if (summary.failures.length > 0) {
+    lines.push('#### First failure', '', '```text', summary.failures[0].message, '```', '');
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Write failing input metadata, report, and each engine's binary log into `failureDir`
+ * so a CI failure can be reproduced locally without re-running the campaign.
+ */
+export function writeFailureArtifacts(failureDir, failure, engines) {
+  fs.mkdirSync(failureDir, { recursive: true });
+  const inputMeta = {
+    key: failure.key,
+    kind: failure.kind,
+    engines,
+    seed: failure.row?.seed ?? null,
+    config_b64url: failure.configB64 ?? null,
+    reproduce:
+      failure.configB64 && failure.row?.seed
+        ? `bloodline replay --chaos ${failure.configB64} --seed ${failure.row.seed}`
+        : null,
+  };
+  fs.writeFileSync(path.join(failureDir, 'input.json'), `${JSON.stringify(inputMeta, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(failureDir, 'report.txt'), `${failure.message}\n`, 'utf8');
+  if (failure.logs) {
+    for (const [eng, buf] of failure.logs.entries()) {
+      if (Buffer.isBuffer(buf)) {
+        fs.writeFileSync(path.join(failureDir, `${eng}.log`), buf);
+      }
+    }
+  }
+}
+
+/**
+ * Execute one engine (`lean`, `native`, or `wasm`) for a single run and return its raw log Buffer.
  * Any crash or unexpected exit code throws an Error (never skipped).
  */
 export async function runEngineLog(engine, row, { specBin, nativeBin, wasmRunner, tmpDir }) {
@@ -562,6 +613,7 @@ export async function compareRuns(
       if (idx >= runs.length) return;
       const row = runs[idx];
       const key = runKey(row);
+      const configB64 = row.configB64 ?? encodeSharedConfig(row);
 
       const logs = new Map();
       let crashed = false;
@@ -581,6 +633,9 @@ export async function compareRuns(
             key,
             kind: 'crash',
             engine: eng,
+            row,
+            configB64,
+            logs,
             message: `CRASH [${key}] (${eng}): ${err.message}`,
           });
         }
@@ -605,6 +660,9 @@ export async function compareRuns(
             key,
             kind: 'divergence',
             diff,
+            row,
+            configB64,
+            logs,
             message: formatDivergenceReport(key, diff, { nameA: baseEngine, nameB: otherEngine }) + extra,
           });
         }
@@ -619,6 +677,9 @@ export async function compareRuns(
             failures.push({
               key,
               kind: 'golden_mismatch',
+              row,
+              configB64,
+              logs,
               message: `GOLDEN MISMATCH [${key}]: ${baseEngine} hash ${actualHash} != golden.tsv ${expectedHash}`,
             });
           }
@@ -627,6 +688,9 @@ export async function compareRuns(
           failures.push({
             key,
             kind: 'golden_missing',
+            row,
+            configB64,
+            logs,
             message: `GOLDEN MISSING [${key}]: no golden.tsv entry for single-engine check`,
           });
         }
@@ -661,6 +725,8 @@ export function parseCliArgs(argv) {
     specBin: null,
     nativeBin: null,
     wasmBin: null,
+    summaryFile: process.env.GITHUB_STEP_SUMMARY || null,
+    failureDir: null,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -721,6 +787,10 @@ export function parseCliArgs(argv) {
       opts.nativeBin = path.resolve(argv[++i] ?? '');
     } else if (arg === '--wasm-bin') {
       opts.wasmBin = path.resolve(argv[++i] ?? '');
+    } else if (arg === '--summary-file') {
+      opts.summaryFile = path.resolve(argv[++i] ?? '');
+    } else if (arg === '--failure-dir') {
+      opts.failureDir = path.resolve(argv[++i] ?? '');
     } else {
       throw new Error(`unknown argument '${arg}'`);
     }
@@ -832,7 +902,18 @@ async function main() {
     });
     const elapsedMs = Date.now() - startMs;
 
+    if (opts.summaryFile) {
+      fs.appendFileSync(
+        opts.summaryFile,
+        formatMarkdownSummary(summary, { engines: opts.engines, modeLabel, elapsedMs }),
+        'utf8',
+      );
+    }
+
     if (summary.failures.length > 0) {
+      if (opts.failureDir) {
+        writeFailureArtifacts(opts.failureDir, summary.failures[0], opts.engines);
+      }
       for (const f of summary.failures) {
         console.error(f.message);
       }
