@@ -1,5 +1,77 @@
 namespace bloodline_wasm
 
-test "wasm workspace smoke" {
-    assert 1u64 + 1u64 == 2u64
+priv fn unpack_status(packed: u64) -> u32 {
+    (packed >> 32u64).to_u32()
+}
+
+priv fn unpack_len(packed: u64) -> u32 {
+    (packed & 0xFFFF_FFFFu64).to_u32()
+}
+
+test "bl_abi_version returns 1" {
+    assert bl_abi_version() == 1u32
+}
+
+test "bl_profile handles valid profiles, invalid inputs, and short buffer" {
+    let buf: [u8; 80] = [0u8; 80]
+    let r_echo = bl_profile(3u32, 1u32, mut buf)
+    assert unpack_status(r_echo) == 0u32
+    assert unpack_len(r_echo) == 80u32
+    let expected = bloodline.Config.encode(bloodline.Config.profile(.Echo, .Default))
+    for i in 0u64..80u64 {
+        assert buf[i] == expected[i]
+    }
+
+    // Unknown protocol -> status 1, len 1.
+    let r_bad_proto = bl_profile(99u32, 1u32, mut buf)
+    assert unpack_status(r_bad_proto) == 1u32
+    assert unpack_len(r_bad_proto) == 1u32
+
+    // Unknown profile -> status 1, len 0.
+    let r_bad_prof = bl_profile(3u32, 99u32, mut buf)
+    assert unpack_status(r_bad_prof) == 1u32
+    assert unpack_len(r_bad_prof) == 0u32
+
+    // Short buffer -> status 2, len 80.
+    let short_buf: [u8; 16] = [0u8; 16]
+    let r_short = bl_profile(1u32, 0u32, mut short_buf)
+    assert unpack_status(r_short) == 2u32
+    assert unpack_len(r_short) == 80u32
+}
+
+test "bl_run returns status 0, 1, and 2 with exact-size retry matching Lean golden hash" {
+    let cfg = bloodline.Config.profile(.Echo, .Default)
+    cfg.max_events = 5_000u32
+    let cfg_bytes = bloodline.Config.encode(cfg)
+
+    // Invalid config length -> status 1, offset 0.
+    let bad_len: [u8; 10] = [0u8; 10]
+    let out_small: [u8; 32] = [0u8; 32]
+    let r_bad_len = bl_run(3u64, bad_len, mut out_small)
+    assert unpack_status(r_bad_len) == 1u32
+    assert unpack_len(r_bad_len) == 0u32
+
+    // Out-of-range drop_ppm (offset 20) -> status 1, offset 20.
+    let bad_drop = cfg_bytes
+    bad_drop[20] = 0xFFu8
+    bad_drop[21] = 0xFFu8
+    bad_drop[22] = 0xFFu8
+    bad_drop[23] = 0x0Fu8
+    let r_bad_drop = bl_run(3u64, bad_drop, mut out_small)
+    assert unpack_status(r_bad_drop) == 1u32
+    assert unpack_len(r_bad_drop) == 20u32
+
+    // Buffer too small -> status 2 with exact needed byte count.
+    let r_small = bl_run(3u64, cfg_bytes, mut out_small)
+    assert unpack_status(r_small) == 2u32
+    let needed = unpack_len(r_small).to_u64()
+    assert needed > 96u64
+
+    // Exact-size retry -> status 0 and matches Lean golden hash a11f30d4e05bfedc.
+    let exact = Vec.new<u8>()
+    exact.resize_u8(needed, 0u8)
+    let r_ok = bl_run(3u64, cfg_bytes, mut exact)
+    assert unpack_status(r_ok) == 0u32
+    assert unpack_len(r_ok).to_u64() == needed
+    assert bloodline.hex64(bloodline.fnv1a64(exact)) == "a11f30d4e05bfedc"
 }
