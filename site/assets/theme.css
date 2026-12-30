@@ -5,3 +5,5 @@
 .docs main > *, .docs article pre, .docs article :not(pre) > code { background-color: transparent; }
 pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); border-left: 0; }
 .docs article pre { background: color-mix(in srgb, var(--structure) 9%, var(--ground)); }
+.docs main > article.page { max-width: 58rem; padding: 0 var(--gutter); margin: 0 auto; }
+.docs article.page .table { overflow-x: auto; }
