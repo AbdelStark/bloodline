@@ -242,10 +242,10 @@ def lastLogTerm (log : List LogEntry) : UInt32 :=
 def majority (nodes : UInt8) : Nat :=
   nodes.toNat / 2 + 1
 
-private def popcount8 (mask : UInt8) : Nat :=
+def popcount8 (mask : UInt8) : Nat :=
   (List.range 8).foldl (fun acc b => if ((mask >>> b.toUInt8) &&& 1) != 0 then acc + 1 else acc) 0
 
-private def setBit8 (mask : UInt8) (bit : UInt8) : UInt8 :=
+def setBit8 (mask : UInt8) (bit : UInt8) : UInt8 :=
   mask ||| ((1 : UInt8) <<< bit)
 
 private def isUpToDate (candLastTerm : UInt32) (candLastIdx : UInt64)
@@ -304,7 +304,7 @@ private def commitObservations (log : List LogEntry) (oldCommit newCommit : UInt
     | none => none)
 
 /-- Build one `AppendEntries` message for peer `p`. -/
-private def buildAppendEntries (s : NodeState) (now : UInt64) (p : NodeId) : Message :=
+def buildAppendEntries (s : NodeState) (now : UInt64) (p : NodeId) : Message :=
   let ni := s.nextIdx[p.toNat]!
   let prevIndex := if ni > 0 then ni - 1 else 0
   let prevTerm := termAt s.log prevIndex
