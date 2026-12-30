@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below, with the commit that you used."
+title: "bloodline: Deterministic simulation testing in Blood, with a Lean 4 model"
+abstract: "A deterministic simulator for distributed protocols, written in Blood. One seed decides the clock, the network, the disk and the faults of a run. A Lean 4 model produces the same event logs and carries proofs about them. Pre-alpha."
+type: software
+authors:
+  - alias: AbdelStark
+    given-names: Abdel
+    website: "https://github.com/AbdelStark"
+repository-code: "https://github.com/AbdelStark/bloodline"
+url: "https://abdelstark.github.io/bloodline/"
+license: MIT
+keywords:
+  - deterministic-simulation-testing
+  - distributed-systems
+  - fault-injection
+  - formal-verification
+  - lean4
+  - blood-lang

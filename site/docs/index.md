@@ -3,7 +3,7 @@
 bloodline tests distributed protocols in a simulator. The simulator decides every delay, lost message, crash and torn write, and it takes all of its decisions from one seed. The same seed gives the same run, always.
 
 > [!WARNING]
-> bloodline is pre-alpha. The simulator runs today as an executable model in Lean 4. The engine in Blood is specified and not written. [Status](status.md) has the details.
+> bloodline is pre-alpha. The simulator runs in Blood and as an executable model in Lean 4. Raft and Vein run only in the model so far. [Status](status.md) has the details.
 
 ## Why a simulator
 

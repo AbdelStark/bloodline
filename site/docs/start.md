@@ -1,8 +1,21 @@
-# Run the model
+# Run it
 
-There is no release and no command line yet. What you can run is the reference engine in Lean.
+There is no release yet. From a clone, you can run the simulator with the `echo` protocol, and all three protocols in the Lean model.
 
-## Build it
+## Run the simulator
+
+You need [Blood](https://github.com/anomalyco/blood).
+
+```sh
+git clone https://github.com/AbdelStark/bloodline
+cd bloodline
+blood toolchain install 0.0.28
+blood run --release bloodline_cli.main -- replay --protocol echo --seed 7 --profile storm
+```
+
+It prints `seed 7: ok (76489 records, trace_hash=06ed51bb74c4f51b)`. With `--print` you see the records, and `run --seeds 0:1000` in place of `replay --seed 7` tries a thousand seeds.
+
+## Build the model
 
 You need [elan](https://github.com/leanprover/elan), which installs the version of Lean that the project pins.
 
@@ -47,7 +60,7 @@ node site/build.mjs --serve
 
 ## Check the workspace
 
-The Blood packages have only their first lines. The gates already work on them.
+These are the first checks that CI runs. [Contributing](../../CONTRIBUTING.md) lists the others.
 
 ```sh
 blood check
