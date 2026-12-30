@@ -1,16 +1,70 @@
-<article class="page">
-<h1>Play</h1>
-<p>bloodline runs every simulation from a single integer seed. The same seed reproduces the same packet drops, delays, crashes, torn writes, and monitor verdict on native, WebAssembly, and Lean 4.</p>
+<section class="play-shell" id="play-app" aria-labelledby="play-title">
+<div class="play-header">
+<h1 id="play-title">Visualizer</h1>
+<p class="play-status" id="play-status" aria-live="polite">Loading bloodline.wasm...</p>
+</div>
 
-<h2>Recorded runs today</h2>
-<p>The <a href="{{up}}index.html#recorder">front page recorder</a> replays six recorded Raft runs directly in the browser, comparing correct runs against planted bugs (<code>ack-before-fsync</code> and <code>vote-amnesia</code>).</p>
+<div class="play-confirm" id="play-confirm" hidden>
+<p id="play-confirm-text"></p>
+<button type="button" class="button main" id="play-confirm-btn">Run anyway</button>
+</div>
 
-<h2>Interactive WebAssembly visualizer</h2>
-<p>The interactive browser simulator (<code>bloodline.wasm</code>, {{bench_wasm_gzip_kib}} KiB gzipped) runs on this path once the worker and timeline canvas land. Its wire contract and URL format are specified in <a href="{{up}}docs/rfcs/RFC-0014-wasm-module-and-visualizer.html">RFC-0014</a>.</p>
+<dl class="play-result" aria-label="Simulation result">
+<div><dt>Verdict</dt><dd id="play-verdict">Pending</dd></div>
+<div><dt>Trace hash</dt><dd id="play-hash">Pending</dd></div>
+<div><dt>CLI command</dt><dd><code id="play-cli">bloodline replay --protocol raft --nodes 3 --seed 118 --max-events 5000 --bug ack-before-fsync</code></dd></div>
+<div><dt>Share</dt><dd><button type="button" class="button" id="play-copy-link">Copy link</button></dd></div>
+</dl>
 
-<h2>Run any seed locally</h2>
-<p>The native command line runs, replays, and shrinks any seed today:</p>
-<pre><code>blood run --release bloodline_cli.main -- replay --protocol raft --seed 118 --profile storm --bug ack-before-fsync
-blood run --release bloodline_cli.main -- shrink --protocol raft --seed 37393 --profile default --bug vote-amnesia</code></pre>
-<p>See <a href="{{up}}docs/start.html">Run the model</a> and <a href="{{up}}docs/rfcs/RFC-0013-command-line.html">RFC-0013</a> for all flags and exit codes.</p>
-</article>
+<div class="play-grid">
+<section class="play-panel" aria-labelledby="topo-heading">
+<h2 id="topo-heading">Cluster topology</h2>
+<div id="play-topology"></div>
+</section>
+<section class="play-panel" aria-labelledby="timeline-heading">
+<h2 id="timeline-heading">Timeline</h2>
+<div id="play-timeline"></div>
+</section>
+</div>
+
+<div class="play-transport" role="region" aria-label="Playback and scrubber controls">
+<button type="button" class="button" id="play-toggle" aria-pressed="false">Play</button>
+<button type="button" class="button" id="play-back" aria-label="Previous record">&lt;</button>
+<button type="button" class="button" id="play-forward" aria-label="Next record">&gt;</button>
+<button type="button" class="button" id="play-jump-violation" disabled>Jump to violation</button>
+<input type="range" id="play-scrubber" min="0" max="0" value="0" aria-label="Event record cursor">
+<span class="play-cursor-label" id="play-cursor-label">Record 0 / 0</span>
+</div>
+
+<section class="play-panel" aria-labelledby="records-heading">
+<h2 id="records-heading">Event records</h2>
+<div class="play-table-controls">
+<label>Kind
+<select id="play-filter-kind">
+<option value="all">All kinds</option>
+<option value="Violation">Violation</option>
+<option value="Observe">Observe</option>
+<option value="Fault">Fault</option>
+<option value="Crash">Crash</option>
+<option value="Boot">Boot</option>
+<option value="Send">Send</option>
+<option value="Deliver">Deliver</option>
+<option value="Blocked">Blocked</option>
+<option value="Write">Write</option>
+<option value="Fsync">Fsync</option>
+</select>
+</label>
+<label>Node
+<select id="play-filter-node">
+<option value="all">All nodes</option>
+</select>
+</label>
+</div>
+<div class="play-table-wrap" tabindex="0" role="region" aria-label="Decoded event records around cursor">
+<table class="play-records-table">
+<thead><tr><th scope="col">Index</th><th scope="col">Time (us)</th><th scope="col">Node</th><th scope="col">Kind</th><th scope="col">Summary</th></tr></thead>
+<tbody id="play-records"></tbody>
+</table>
+</div>
+</section>
+</section>
