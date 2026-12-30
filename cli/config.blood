@@ -422,7 +422,7 @@ pub fn ConfigBuilder.build(b: ConfigBuilder) -> bloodline.Config fails { CliErro
 }
 
 /// Parse an argument slice containing only CONFIG options into a validated `Config`.
-pub fn parse_config_args(args: [str]) -> bloodline.Config fails { CliError } {
+priv fn parse_config_args(args: [str]) -> bloodline.Config fails { CliError } {
     let b = ConfigBuilder.new()
     let i: u64 = 0u64
     while i < args.len() {

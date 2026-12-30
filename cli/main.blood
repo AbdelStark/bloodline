@@ -104,10 +104,11 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
             if name == "replay" {
                 return execute_replay(rest)?
             }
-            // Validate any CONFIG flags up front; shrink lands in #57.
-            let _cfg = parse_config_args(rest)?
+            if name == "shrink" {
+                return execute_shrink(rest)?
+            }
             fail CliError.InvalidArgs {
-                message: "command '${name}' is not implemented yet",
+                message: "unknown command '${name}'",
             }
         },
     }

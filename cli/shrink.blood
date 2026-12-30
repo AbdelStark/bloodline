@@ -1,0 +1,217 @@
+namespace bloodline_cli
+
+/// Parsed options for `bloodline shrink` (RFC-0013).
+@derive(Eq, Show)
+pub struct ShrinkCliOptions {
+    cfg: bloodline.Config,
+    seed: u64,
+    max_runs: u32,
+    out_path: Option<str>,
+    json: bool,
+}
+
+/// Parse `bloodline shrink` arguments (excluding the leading `"shrink"`).
+pub fn parse_shrink_args(args: [str]) -> ShrinkCliOptions fails { CliError } {
+    let cb = ConfigBuilder.new()
+    let seed = Option.None<u64>
+    let max_runs: u32 = 2_000u32
+    let out_path = Option.None<str>
+    let json = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        match ConfigBuilder.try_consume(mut cb, args, i)? {
+            .Some(next) => {
+                i = next
+                continue
+            },
+            .None => {},
+        }
+        let tok = args[i].clone()
+        let (flag, inline_val) = replay_split_eq(tok)
+        if flag == "--seed" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            let .Some(s) = parse_u64_strict(val) else {
+                fail CliError.InvalidArgs {
+                    message: "invalid --seed value '${val}' (expected unsigned 64-bit integer)",
+                }
+            }
+            seed = Option.Some(s)
+            i = next
+            continue
+        }
+        if flag == "--max-runs" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            let .Some(n) = parse_u64_strict(val) else {
+                fail CliError.InvalidArgs {
+                    message: "invalid --max-runs value '${val}' (expected positive integer)",
+                }
+            }
+            if n == 0u64 || n > 4_294_967_295u64 {
+                fail CliError.InvalidArgs {
+                    message: "invalid --max-runs value '${val}' (allowed: 1..=4294967295)",
+                }
+            }
+            max_runs = n.to_u32()
+            i = next
+            continue
+        }
+        if flag == "--out" {
+            let (val, next) = replay_take_val(flag, move inline_val, args, i)?
+            if val.len() == 0u64 {
+                fail CliError.InvalidArgs {
+                    message: "option '--out' requires a non-empty file path",
+                }
+            }
+            out_path = Option.Some(move val)
+            i = next
+            continue
+        }
+        if flag == "--json" {
+            if inline_val.is_some() {
+                fail CliError.InvalidArgs {
+                    message: "flag '--json' does not take a value",
+                }
+            }
+            json = true
+            i += 1u64
+            continue
+        }
+        fail CliError.InvalidArgs {
+            message: "unknown option '${flag}' for shrink",
+        }
+    }
+
+    let .Some(s) = seed else {
+        fail CliError.InvalidArgs {
+            message: "shrink requires --seed U64",
+        }
+    }
+    let cfg = ConfigBuilder.build(cb)?
+    ShrinkCliOptions {
+        cfg,
+        seed: s,
+        max_runs,
+        out_path,
+        json,
+    }
+}
+
+/// Format a concise text summary when `shrink` writes a plan file to `--out` without `--json`.
+pub fn format_shrink_summary(plan: Plan, initial_faults: u64, out_path: str) -> str {
+    let hash_hex = bloodline.hex64(plan.trace_hash)
+    let status = if plan.minimal { "minimal" } else { "budget-limited" }
+    "seed ${plan.seed}: shrunk ${plan.violation.name} from ${initial_faults} to ${plan.faults.len()} fault(s) in ${plan.runs} run(s) (${status}, trace_hash=${hash_hex})\n  plan:   ${out_path}\n  replay: bloodline replay --plan ${out_path}\n"
+}
+
+priv fn ensure_shrink_protocol_available(cfg: bloodline.Config) fails { CliError } {
+    if cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo)
+        && cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Raft)
+    {
+        fail CliError.InvalidConfig {
+            message: "protocol code ${cfg.protocol} is not available yet (supported: echo, raft)",
+        }
+    }
+}
+
+priv fn shrink_run_checked(cfg: bloodline.Config, seed: u64, filter: bloodline.FaultFilter) -> bloodline.RunResult {
+    match try bloodline_examples.run_protocol(cfg, seed, filter, false) {
+        .Ok(r) => r,
+        .Err(_) => bloodline.RunResult {
+            violation: Option.None<bloodline.Violation>,
+            end: bloodline.EndReason.Budget,
+            steps: 0u64,
+            records: 0u64,
+            virtual_us: 0u64,
+            faults: Vec.new<bloodline.FiredFault>(),
+            trace_hash: 0u64,
+            log: Vec.new<u8>(),
+        },
+    }
+}
+
+/// Execute `bloodline shrink`: runs RFC-0008 shrinker, verifies the final fault set under the
+/// original `cfg` to capture authoritative `trace_hash` and `event_index`, writes `--out` atomically,
+/// and prints JSON or summary to stdout.
+pub fn execute_shrink(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let opts = parse_shrink_args(args)?
+    ensure_shrink_protocol_available(opts.cfg)?
+
+    let seed = opts.seed
+    let shrink_res = match try bloodline.shrink(
+        opts.cfg,
+        seed,
+        bloodline.ShrinkOptions { max_runs: opts.max_runs },
+        { c, filter => shrink_run_checked(c, seed, filter) },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => match err {
+            .NoViolation => fail CliError.NoViolation {
+                message: "seed ${seed} did not produce a violation",
+            },
+            .Unstable => fail CliError.Nondeterminism {
+                message: "nondeterminism detected while shrinking seed ${seed}: kept fault set failed to reproduce violation",
+            },
+        },
+    }
+
+    // Authoritative verification replay with the ORIGINAL config (not lowered max_events)
+    // and keep_log = true so trace_hash and event_index match `replay --plan` exactly.
+    let verify_filter = bloodline.FaultFilter.Only { ids: shrink_res.faults.clone() }
+    let verify_res = match try bloodline_examples.run_protocol(opts.cfg, seed, verify_filter, true) {
+        .Ok(r) => r,
+        .Err(_) => fail CliError.InvalidConfig {
+            message: "protocol code ${opts.cfg.protocol} is not available yet (supported: echo, raft)",
+        },
+    }
+    let verify_viol = match verify_res.violation {
+        .Some(v) => {
+            if v.kind != shrink_res.violation.kind {
+                fail CliError.Nondeterminism {
+                    message: "nondeterminism detected on final verification of shrunk seed ${seed}",
+                }
+            }
+            v
+        },
+        .None => fail CliError.Nondeterminism {
+            message: "nondeterminism detected: shrunk fault set for seed ${seed} failed to reproduce under original config",
+        },
+    }
+
+    let decoded_records = match try bloodline.decode_log(verify_res.log) {
+        .Ok(ev_log) => ev_log.records,
+        .Err(_) => Vec.new<bloodline.LogRecord>(),
+    }
+    let (ev_idx, _t_us) = violation_location(decoded_records)
+
+    let plan = Plan {
+        seed,
+        cfg: opts.cfg,
+        faults: shrink_res.faults,
+        violation: PlanViolation {
+            kind: bloodline.ViolationKind.code(verify_viol.kind),
+            name: violation_kind_name(verify_viol.kind),
+            event_index: ev_idx,
+        },
+        minimal: shrink_res.minimal,
+        runs: shrink_res.runs,
+        trace_hash: verify_res.trace_hash,
+    }
+    let plan_json = encode_plan(plan)
+
+    match opts.out_path {
+        .Some(path) => {
+            write_file_atomic(path, std.bytes.of_str(plan_json))?
+            if opts.json {
+                write_stdout(plan_json)?
+            } else {
+                write_stdout(format_shrink_summary(plan, shrink_res.initial_faults, path))?
+            }
+        },
+        .None => {
+            write_stdout(plan_json)?
+        },
+    }
+
+    EXIT_VIOLATION
+}

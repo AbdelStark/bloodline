@@ -54,6 +54,7 @@ test "parse_replay_args handles seed, log, print ranges, json, and errors" {
             ReplayOptions {
                 cfg: bloodline.Config.profile(.Echo, .Default),
                 seed: 0u64,
+                plan_path: Option.None<str>,
                 log_path: Option.None<str>,
                 print_range: Option.None<PrintRange>,
                 json: false,
@@ -109,9 +110,9 @@ test "parse_replay_args handles seed, log, print ranges, json, and errors" {
         },
     }
 
-    // --plan not yet implemented -> exit 2.
-    let plan_arg: [str; 2] = ["--plan", "p.json"]
-    match try parse_replay_args(plan_arg) {
+    // --plan combined with --seed -> exit 2.
+    let plan_and_seed: [str; 4] = ["--plan", "p.json", "--seed", "3"]
+    match try parse_replay_args(plan_and_seed) {
         .Ok(_) => assert false,
         .Err(err) => {
             assert CliError.exit_code(err) == EXIT_INVALID
@@ -137,6 +138,7 @@ test "replay writes exact binary log matching in-memory log and Lean golden hash
         let opts = ReplayOptions {
             cfg: cfg.clone(),
             seed: 3u64,
+            plan_path: Option.None<str>,
             log_path: Option.Some(log_file.clone()),
             print_range: Option.None<PrintRange>,
             json: false,
@@ -207,6 +209,7 @@ test "replay --print FROM:COUNT bounds and --json formatting" {
         let opts_5 = ReplayOptions {
             cfg: cfg.clone(),
             seed: 1u64,
+            plan_path: Option.None<str>,
             log_path: Option.None<str>,
             print_range: Option.Some(PrintRange { from: 0u64, count: Option.Some(5u64) }),
             json: false,
@@ -239,6 +242,7 @@ test "replay --print FROM:COUNT bounds and --json formatting" {
         let opts_oob = ReplayOptions {
             cfg: cfg.clone(),
             seed: 1u64,
+            plan_path: Option.None<str>,
             log_path: Option.None<str>,
             print_range: Option.Some(PrintRange { from: 999_999u64, count: Option.Some(5u64) }),
             json: false,
@@ -301,6 +305,7 @@ test "replay exits 10 on violation and 11 on nondeterminism" {
         let opts_json = ReplayOptions {
             cfg: cfg.clone(),
             seed: 42u64,
+            plan_path: Option.None<str>,
             log_path: Option.None<str>,
             print_range: Option.None<PrintRange>,
             json: true,
@@ -342,6 +347,7 @@ test "replay exits 10 on violation and 11 on nondeterminism" {
         let opts_nd = ReplayOptions {
             cfg: cfg.clone(),
             seed: 42u64,
+            plan_path: Option.None<str>,
             log_path: Option.None<str>,
             print_range: Option.None<PrintRange>,
             json: false,
