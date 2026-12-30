@@ -397,7 +397,7 @@ theorem applyWalRecords_no_hardState (p : Persistent) (recs : List WalRecord)
           exact ih { p with log := p.log.take (if f == 0 then 0 else (f - 1).toNat) }
             (fun r' hr' => h r' (List.mem_cons_of_mem _ hr'))
 
-private theorem mergeEntries_no_hardState (log : List LogEntry) (prevIndex : UInt64)
+theorem mergeEntries_no_hardState (log : List LogEntry) (prevIndex : UInt64)
     (incoming : List LogEntry) :
     ∀ r ∈ (Bloodline.Raft.mergeEntries log prevIndex incoming).2.1, ∀ t vf, r ≠ .hardState t vf := by
   unfold Bloodline.Raft.mergeEntries
@@ -458,7 +458,7 @@ private theorem mergeEntries_no_hardState (log : List LogEntry) (prevIndex : UIn
             exact hfold (e :: rest) (curLog.take (idx - 1).toNat) (WalRecord.truncate idx :: walRev)
               (Bloodline.Monitor.obsLogTruncated idx :: obsRev) hbase r (List.mem_reverse.mp hr) t vf
 
-private theorem applyCommitted_term_vf (s : NodeState) (isLeader : Bool) :
+theorem applyCommitted_term_vf (s : NodeState) (isLeader : Bool) :
     (Bloodline.Raft.applyCommitted s isLeader).1.term = s.term ∧
     (Bloodline.Raft.applyCommitted s isLeader).1.votedFor = s.votedFor := by
   unfold Bloodline.Raft.applyCommitted

@@ -23,5 +23,7 @@ theorem package_builds : True := trivial
 #print axioms Bloodline.Proofs.Raft.reachable_stateMatchesStable
 #print axioms Bloodline.Proofs.Raft.reachable_stable_term_mono
 #print axioms Bloodline.Proofs.Raft.majority_intersection
+#print axioms Bloodline.Proofs.Raft.election_safety
+#print axioms Bloodline.Proofs.Raft.election_safety_history
 
 end Bloodline.Audit
