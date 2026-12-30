@@ -4,6 +4,48 @@
 <p class="play-status" id="play-status" aria-live="polite">Loading bloodline.wasm...</p>
 </div>
 
+<form class="play-controls" id="play-controls" aria-label="Simulation controls">
+<fieldset class="play-fieldset">
+<legend>Run configuration</legend>
+<div class="play-control-row">
+<label for="ctrl-seed">Seed
+<input type="text" id="ctrl-seed" inputmode="numeric" autocomplete="off" spellcheck="false" value="118">
+</label>
+<button type="button" class="button" id="ctrl-seed-next">+1</button>
+<button type="button" class="button" id="ctrl-seed-random">Random</button>
+<label for="ctrl-protocol">Protocol
+<select id="ctrl-protocol">
+<option value="1">Raft</option>
+<option value="2">Vein</option>
+<option value="3">Echo</option>
+</select>
+</label>
+<label for="ctrl-nodes">Nodes
+<select id="ctrl-nodes"></select>
+</label>
+<label for="ctrl-bug">Planted bug
+<select id="ctrl-bug"></select>
+</label>
+<div class="play-presets" role="group" aria-label="Chaos profile presets">
+<button type="button" class="button" data-profile="calm">Calm</button>
+<button type="button" class="button" data-profile="default">Default</button>
+<button type="button" class="button" data-profile="storm">Storm</button>
+</div>
+<button type="submit" class="button main" id="ctrl-run">Run</button>
+</div>
+</fieldset>
+
+<fieldset class="play-fieldset">
+<legend>Chaos parameters</legend>
+<div class="play-sliders" id="play-sliders"></div>
+</fieldset>
+
+<details class="play-advanced">
+<summary>Advanced configuration</summary>
+<div class="play-advanced-grid" id="play-advanced"></div>
+</details>
+</form>
+
 <div class="play-confirm" id="play-confirm" hidden>
 <p id="play-confirm-text"></p>
 <button type="button" class="button main" id="play-confirm-btn">Run anyway</button>
@@ -12,7 +54,7 @@
 <dl class="play-result" aria-label="Simulation result">
 <div><dt>Verdict</dt><dd id="play-verdict">Pending</dd></div>
 <div><dt>Trace hash</dt><dd id="play-hash">Pending</dd></div>
-<div><dt>CLI command</dt><dd><code id="play-cli">bloodline replay --protocol raft --nodes 3 --seed 118 --max-events 5000 --bug ack-before-fsync</code></dd></div>
+<div><dt>CLI command</dt><dd><code id="play-cli">bloodline replay --protocol raft --seed 118 --profile storm --bug ack-before-fsync</code></dd></div>
 <div><dt>Share</dt><dd><button type="button" class="button" id="play-copy-link">Copy link</button></dd></div>
 </dl>
 
@@ -39,7 +81,7 @@
 <section class="play-panel" aria-labelledby="records-heading">
 <h2 id="records-heading">Event records</h2>
 <div class="play-table-controls">
-<label>Kind
+<label for="play-filter-kind">Kind
 <select id="play-filter-kind">
 <option value="all">All kinds</option>
 <option value="Violation">Violation</option>
@@ -54,7 +96,7 @@
 <option value="Fsync">Fsync</option>
 </select>
 </label>
-<label>Node
+<label for="play-filter-node">Node
 <select id="play-filter-node">
 <option value="all">All nodes</option>
 </select>

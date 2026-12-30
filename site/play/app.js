@@ -1,19 +1,49 @@
-// Interactive /play/ visualizer controller (RFC-0014#page).
+// Interactive /play/ visualizer controller with chaos controls and live share links (RFC-0014#page).
 // Uses zero innerHTML; updates DOM exclusively via textContent and DOM/SVG nodes.
 
 import { PROTOCOL, encodeConfig, makeProfile } from './config.js'
 import { decodeLog } from './log.js'
 import { buildTimeline } from './reducer.js'
-import { formatShareLink, parseShareLink } from './url.js'
+import { formatShareLink, parseSeed, parseShareLink } from './url.js'
 import { SimulationClient } from './client.js'
-import { buildCliCommand } from './worker.js'
 import { computeRecordWindow, renderRecordTable, renderTimelineSvg, renderTopologySvg } from './views.js'
+import {
+  ADVANCED_FIELDS,
+  PRIMARY_SLIDERS,
+  applyFieldChange,
+  applyProfilePreset,
+  applyProtocolChange,
+  bugOptionsForProtocol,
+  formatCliReplayCommand,
+  formatSliderValue,
+  nextSeed,
+  nodeOptionsForProtocol,
+} from './controls.js'
 
 const $ = (id) => document.getElementById(id)
+
+function randomU64Seed() {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new BigUint64Array(1)
+    crypto.getRandomValues(buf)
+    return buf[0]
+  }
+  return BigInt(Math.floor(Math.random() * 1_000_000))
+}
 
 function bootVisualizer() {
   const root = $('play-app')
   if (!root) return
+
+  const form = $('play-controls')
+  const seedInput = $('ctrl-seed')
+  const seedNextBtn = $('ctrl-seed-next')
+  const seedRandBtn = $('ctrl-seed-random')
+  const protoSelect = $('ctrl-protocol')
+  const nodesSelect = $('ctrl-nodes')
+  const bugSelect = $('ctrl-bug')
+  const slidersBox = $('play-sliders')
+  const advancedBox = $('play-advanced')
 
   const statusEl = $('play-status')
   const confirmBox = $('play-confirm')
@@ -48,7 +78,12 @@ function bootVisualizer() {
   let activeConfig = { ...makeProfile(PROTOCOL.RAFT, 'storm'), bug: 2, max_events: 5000 }
   let activeCursor = 0
   let playTimer = null
+  let debounceTimer = null
   let pendingConfirm = null
+
+  const sliderInputs = new Map()
+  const sliderOutputs = new Map()
+  const advancedInputs = new Map()
 
   function setStatus(text, isError = false) {
     statusEl.textContent = text
@@ -62,6 +97,134 @@ function bootVisualizer() {
     }
     playBtn.textContent = 'Play'
     playBtn.setAttribute('aria-pressed', 'false')
+  }
+
+  function syncUrl(includeCursor = false) {
+    try {
+      const link = formatShareLink({
+        seed: activeSeed,
+        config: activeConfig,
+        cursor: includeCursor ? activeCursor : null,
+      })
+      window.history.replaceState(null, '', link)
+    } catch {
+      // Ignore history errors in restricted frames.
+    }
+  }
+
+  function populateSelect(selectEl, options, selectedValue) {
+    const frag = document.createDocumentFragment()
+    for (const optDef of options) {
+      const opt = document.createElement('option')
+      opt.value = String(optDef.value)
+      opt.textContent = String(optDef.label)
+      if (optDef.value === selectedValue) opt.selected = true
+      frag.append(opt)
+    }
+    selectEl.replaceChildren(frag)
+  }
+
+  function buildSliderControls() {
+    const frag = document.createDocumentFragment()
+    for (const spec of PRIMARY_SLIDERS) {
+      const item = document.createElement('div')
+      item.className = 'play-slider-item'
+      const head = document.createElement('div')
+      head.className = 'play-slider-head'
+      const id = `ctrl-${spec.field}`
+      const label = document.createElement('label')
+      label.setAttribute('for', id)
+      label.textContent = spec.label
+      const out = document.createElement('output')
+      out.setAttribute('for', id)
+      head.append(label, out)
+
+      const input = document.createElement('input')
+      input.type = 'range'
+      input.id = id
+      input.min = String(spec.min)
+      input.max = String(spec.max)
+      input.step = String(spec.step)
+      input.addEventListener('input', () => {
+        try {
+          activeConfig = applyFieldChange(activeConfig, spec.field, input.value)
+          out.textContent = formatSliderValue(activeConfig[spec.field], spec.unit)
+          syncUrl(false)
+          scheduleRun()
+        } catch (err) {
+          setStatus(`Invalid ${spec.label}: ${err instanceof Error ? err.message : String(err)}`, true)
+        }
+      })
+
+      sliderInputs.set(spec.field, input)
+      sliderOutputs.set(spec.field, out)
+      item.append(head, input)
+      frag.append(item)
+    }
+    slidersBox.replaceChildren(frag)
+  }
+
+  function buildAdvancedControls() {
+    const frag = document.createDocumentFragment()
+    for (const spec of ADVANCED_FIELDS) {
+      const id = `ctrl-${spec.field}`
+      const label = document.createElement('label')
+      label.setAttribute('for', id)
+      label.textContent = spec.label
+      const input = document.createElement('input')
+      input.type = 'number'
+      input.id = id
+      input.min = String(spec.min)
+      input.max = String(spec.max)
+      input.step = String(spec.step)
+      input.addEventListener('change', () => {
+        try {
+          activeConfig = applyFieldChange(activeConfig, spec.field, input.value)
+          syncControlsFromState()
+          syncUrl(false)
+          runSimulation(activeSeed, activeConfig)
+        } catch (err) {
+          setStatus(`Invalid ${spec.label}: ${err instanceof Error ? err.message : String(err)}`, true)
+        }
+      })
+      advancedInputs.set(spec.field, input)
+      label.append(input)
+      frag.append(label)
+    }
+    advancedBox.replaceChildren(frag)
+  }
+
+  function syncControlsFromState() {
+    seedInput.value = activeSeed.toString(10)
+    protoSelect.value = String(activeConfig.protocol)
+    populateSelect(
+      nodesSelect,
+      nodeOptionsForProtocol(activeConfig.protocol).map((n) => ({ value: n, label: String(n) })),
+      activeConfig.nodes,
+    )
+    populateSelect(bugSelect, bugOptionsForProtocol(activeConfig.protocol), activeConfig.bug)
+
+    for (const spec of PRIMARY_SLIDERS) {
+      const input = sliderInputs.get(spec.field)
+      const out = sliderOutputs.get(spec.field)
+      const val = activeConfig[spec.field]
+      input.value = String(Math.min(spec.max, Math.max(spec.min, val)))
+      input.disabled = spec.field === 'rollback_ppm' && activeConfig.protocol === PROTOCOL.RAFT
+      out.textContent = formatSliderValue(val, spec.unit)
+    }
+
+    for (const spec of ADVANCED_FIELDS) {
+      const input = advancedInputs.get(spec.field)
+      input.value = String(activeConfig[spec.field])
+    }
+  }
+
+  function scheduleRun() {
+    if (debounceTimer !== null) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      runSimulation(activeSeed, activeConfig)
+    }, 150)
   }
 
   function renderAt(index) {
@@ -110,6 +273,8 @@ function bootVisualizer() {
     pendingConfirm = null
     activeSeed = seed
     activeConfig = config
+    syncControlsFromState()
+    cliEl.textContent = formatCliReplayCommand(seed, config)
     setStatus(`Running seed ${seed.toString(10)}...`)
 
     const cfgBytes = encodeConfig(config)
@@ -142,7 +307,7 @@ function bootVisualizer() {
       ? `Violation: ${violation.kindName} at event #${violation.index} (node n${violation.node})`
       : `Pass (${timeline.finalState.endReason}, ${timeline.records.length} records)`
     hashEl.textContent = `${res.hash} (${Math.round(res.elapsedMs)} ms)`
-    cliEl.textContent = buildCliCommand(seed, config)
+    cliEl.textContent = formatCliReplayCommand(seed, config)
 
     jumpViolationBtn.disabled = !violation
     const targetCursor = initialCursor !== null
@@ -153,6 +318,58 @@ function bootVisualizer() {
 
     setStatus(`Completed ${timeline.records.length} records in ${Math.round(res.elapsedMs)} ms.`)
     renderAt(targetCursor)
+  }
+
+  buildSliderControls()
+  buildAdvancedControls()
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    try {
+      activeSeed = parseSeed(seedInput.value.trim())
+      syncUrl(false)
+      runSimulation(activeSeed, activeConfig)
+    } catch (err) {
+      setStatus(`Invalid seed: ${err instanceof Error ? err.message : String(err)}`, true)
+    }
+  })
+
+  seedNextBtn.addEventListener('click', () => {
+    activeSeed = nextSeed(activeSeed)
+    syncUrl(false)
+    runSimulation(activeSeed, activeConfig)
+  })
+
+  seedRandBtn.addEventListener('click', () => {
+    activeSeed = randomU64Seed()
+    syncUrl(false)
+    runSimulation(activeSeed, activeConfig)
+  })
+
+  protoSelect.addEventListener('change', () => {
+    activeConfig = applyProtocolChange(activeConfig, Number(protoSelect.value))
+    syncUrl(false)
+    runSimulation(activeSeed, activeConfig)
+  })
+
+  nodesSelect.addEventListener('change', () => {
+    activeConfig = applyFieldChange(activeConfig, 'nodes', nodesSelect.value)
+    syncUrl(false)
+    runSimulation(activeSeed, activeConfig)
+  })
+
+  bugSelect.addEventListener('change', () => {
+    activeConfig = applyFieldChange(activeConfig, 'bug', bugSelect.value)
+    syncUrl(false)
+    runSimulation(activeSeed, activeConfig)
+  })
+
+  for (const btn of form.querySelectorAll('[data-profile]')) {
+    btn.addEventListener('click', () => {
+      activeConfig = applyProfilePreset(activeConfig, btn.dataset.profile)
+      syncUrl(false)
+      runSimulation(activeSeed, activeConfig)
+    })
   }
 
   confirmBtn.addEventListener('click', () => {
@@ -235,16 +452,17 @@ function bootVisualizer() {
     }
   })
 
-  // Parse share link if query/hash parameters exist; otherwise run the default Raft storm bug demo.
   const hasParams = window.location.search.length > 1 || window.location.hash.length > 1
   if (hasParams) {
     try {
       const parsed = parseShareLink(window.location.href)
       runSimulation(parsed.seed, parsed.config, { initialCursor: parsed.cursor })
     } catch (err) {
+      syncControlsFromState()
       setStatus(`Invalid share link: ${err instanceof Error ? err.message : String(err)}`, true)
     }
   } else {
+    syncUrl(false)
     runSimulation(activeSeed, activeConfig)
   }
 }
