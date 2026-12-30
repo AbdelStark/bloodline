@@ -17,7 +17,7 @@ PRD section 2 asks for a delta-debugging minimizer over fault events. PRD sectio
 
 - If the budget is not exhausted, the result is 1-minimal: removing any one remaining fault loses the violation.
 - Same input and budget give the same output, on every platform.
-- The planted bugs shrink to at most 10 faults.
+- The planted Raft bugs shrink within the settled thresholds in [Open Questions](#open-questions): at most 20 faults for `AckBeforeFsync` and at most 64 faults for `VoteAmnesia`, with `minimal = true` within 2,000 runs.
 
 ## Non-Goals
 
@@ -135,14 +135,30 @@ M3, after the monitors. The plan schema is versioned separately from the config.
 
 - Synthetic `run` closures with a known answer: violation iff `{a, b}` is in the set; iff any of ten faults is; iff the set has at least three members. Check the result and 1-minimality.
 - Budget of 1, and a budget that ends inside phase 3: a valid partial result.
-- Planted Raft bugs: from each golden failing seed, a result with at most 10 faults and `minimal = true` within 2,000 runs.
+- Planted Raft bugs: from each golden failing seed, a result within the settled thresholds (at most 20 faults for `AckBeforeFsync`, at most 64 faults for `VoteAmnesia`) and `minimal = true` within 2,000 runs.
 - For every golden result, remove each fault in turn and confirm that the violation disappears.
 - Same plan bytes on two platforms.
 - `Unstable` with a closure that alternates its answer.
 
 ## Open Questions
 
-- **OQ-2: thresholds for the planted bugs.** The limits of 10 faults and 2,000 runs are engineering estimates, not measurements. Owner: AbdelStark. Resolution: measure over 100 failing seeds per bug when the shrinker lands, and record the final numbers here before closing M3.
+- **OQ-2: thresholds for the planted bugs (Resolved).** Measured over the first 100 failing seeds per Raft bug mode on the `default` profile (3 nodes, `max_events = 20,000`, `max_runs = 2,000`, release build of `bloodline_cli.main`, 12 parallel workers on macOS arm64, Blood 0.0.28):
+
+  | Bug mode | Failing seeds (scanned) | `minimal = true` | Remaining faults (p50 / p95 / max) | Runs (p50 / p95 / max) | Wall time per seed (p50 / p95, 12 workers) |
+  |---|---|---|---|---|---|
+  | `AckBeforeFsync` | 100 (2,000) | 99/100 (99.0%) | 6 / 28 / 74 (minimal only: 6 / 28 / 40) | 126 / 1,133 / 2,000 | 3.1 s / 32.4 s (90.4 s total) |
+  | `VoteAmnesia` | 100 (160,000) | 52/100 (52.0%) | 59 / 222 / 289 (minimal only: 32 / 62 / 66) | 1,795 / 2,000 / 2,000 | 51.6 s / 70.3 s (365.9 s total) |
+
+  Golden failing seeds (`max_runs = 2,000`, all `minimal = true` with 1-minimality verified):
+  - `AckBeforeFsync`, `default` seed 6 (`CommittedEntryLost`): 5 faults, 63 runs.
+  - `AckBeforeFsync`, `storm` (`max_events = 5,000`) seed 5 (`CommittedEntryLost`): 17 faults, 175 runs.
+  - `VoteAmnesia`, `default` seed 26 (`TwoLeaders`): 46 faults, 999 runs (release CLI; exceeds the 30 s per-test debug timeout in `blood test`).
+  - `VoteAmnesia`, `default` seed 37393 (`TwoLeaders`): 7 faults, 85 runs (used in the debug `blood test` suite).
+  - `VoteAmnesia`, `storm` (`max_events = 5,000`) seed 274 (`TwoLeaders`): 25 faults, 437 runs.
+
+  `AckBeforeFsync` fails locally and shrinks to a median of 6 faults in 126 runs. `VoteAmnesia` requires a crash during an election window late in a 20,000-event run; because fault identity is stable per link and epoch only (see [00 Overview](../spec/00-overview.md#where-this-specification-may-be-wrong)), removing earlier drops or reorders shifts link ordinals, leaving larger 1-minimal sets (32 to 66 faults when minimal) and causing 48/100 `VoteAmnesia` seeds to exhaust the 2,000-run budget.
+
+  Settled CI thresholds (keeping `max_runs = 2,000`, `minimal = true`, and 1-minimality verified at the golden seeds): at most **20 faults** for `AckBeforeFsync` and at most **64 faults** for `VoteAmnesia`. Any future ordinal-retry shrink phase is tracked separately outside M3.
 
 ## References
 

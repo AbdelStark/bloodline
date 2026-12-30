@@ -40,7 +40,7 @@ There is no coverage percentage target. Each rule in an RFC has a test, and the 
 | FR9 benchmarks and deployment | Schema test; size gate; job dependencies |
 | M1 | `spec` job; emitter determinism test |
 | M2 | Conformance on the Echo runs of the shared set, native and wasm against Lean; compile-fail suite |
-| M3 | Planted bugs caught at golden seeds and shrunk to at most 10 faults; 100,000 seeds per Raft configuration |
+| M3 | Planted bugs caught at golden seeds and shrunk within the settled thresholds in [RFC-0008](../rfcs/RFC-0008-trace-shrinker.md#open-questions); 100,000 seeds per Raft configuration |
 | M4 | 50,000 Vein seeds; conformance on Vein seeds |
 | M5 | Browser test on golden links; benchmark document published; deployment after gates |
 
