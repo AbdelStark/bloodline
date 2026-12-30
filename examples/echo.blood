@@ -148,13 +148,6 @@ pub layer Echo(node_count: u8): bloodline.Protocol needs {
     }
 }
 
-priv layer EchoNoopMonitor(): bloodline.Monitor {
-    fn observe(r: bloodline.LogRecord) -> Option<bloodline.Violation> {
-        let _ = r
-        Option.None<bloodline.Violation>
-    }
-}
-
 /// Run a bundled protocol selected from `cfg` with no external service needs (RFC-0003#entry-point).
 /// Returns `ProtocolError.NotAvailable` for Raft and Vein until those protocols land.
 pub fn run_protocol(
@@ -164,7 +157,7 @@ pub fn run_protocol(
     keep_log: bool,
 ) -> bloodline.RunResult fails { ProtocolError } {
     if cfg.protocol == bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo) {
-        provide { bloodline.Sim, Echo(cfg.nodes), EchoNoopMonitor() } {
+        provide { bloodline.Sim, Echo(cfg.nodes), bloodline.Builtin(bloodline.MonitorSet.echo()) } {
             bloodline.run(cfg, seed, filter, keep_log)
         }
     } else {
