@@ -71,7 +71,7 @@ export default {
   warning: ['Pre-alpha.', 'A development and testing tool. Do not use it in production clusters, and do not use its reference protocols to protect real data or keys.'],
   status: 'pre-alpha, v0.1 in development',
   nav: [['Play', 'play/index.html'], ['Docs', 'docs/index.html'], ['Benchmarks', 'benchmarks/index.html'], ['Status', 'docs/status.html']],
-  copy: [['site/emit/out', 'recordings'], ['bench/baseline.json', 'data/baseline.json']],
+  copy: [['site/emit/out', 'recordings'], ['bench/baseline.json', 'data/baseline.json'], ['site/play', 'play']],
   values: loadBenchmarkValues,
   pages: [
     { file: 'index.html', out: 'index.html', title: 'bloodline: one seed, the whole history', className: 'landing', description: summary,
