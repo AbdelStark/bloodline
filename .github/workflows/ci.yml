@@ -48,6 +48,20 @@ jobs:
       - name: Run workspace tests
         run: blood test
 
+      - name: Setup Node.js for macOS golden check
+        if: matrix.os == 'macos-15'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.node-version'
+
+      - name: Build native bloodline CLI on macOS arm64
+        if: matrix.os == 'macos-15'
+        run: blood build bloodline_cli.main -o /tmp/bloodline-native
+
+      - name: Compare macOS arm64 native logs against golden.tsv (Echo shared set)
+        if: matrix.os == 'macos-15'
+        run: node conformance/compare.mjs --engines native --set shared --protocol echo --native-bin /tmp/bloodline-native --jobs 4
+
   docs:
     name: docs
     timeout-minutes: 10
@@ -165,11 +179,20 @@ jobs:
           use-github-cache: true
           lake-package-directory: spec
 
+      - name: Install clang-18 and lld-18 for wasm32 linking
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
       - name: Build native bloodline CLI
         run: blood build bloodline_cli.main -o /tmp/bloodline-native
 
-      - name: Compare Lean and native logs byte for byte (Echo shared set)
-        run: node conformance/compare.mjs --engines lean,native --set shared --protocol echo --native-bin /tmp/bloodline-native --jobs 4
+      - name: Build freestanding wasm32 module
+        run: blood build bloodline_wasm --target wasm32-unknown-unknown --emit cdylib -o /tmp/bloodline.wasm
+
+      - name: Compare Lean, native, and wasm logs byte for byte (Echo shared set)
+        run: node conformance/compare.mjs --engines lean,native,wasm --set shared --protocol echo --native-bin /tmp/bloodline-native --wasm-bin /tmp/bloodline.wasm --jobs 4
 
   wasm:
     name: wasm
