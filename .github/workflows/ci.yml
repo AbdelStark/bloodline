@@ -129,6 +129,9 @@ jobs:
       - name: Check Lean forbidden tokens
         run: node conformance/gates.mjs
 
+      - name: Verify golden conformance table
+        run: node conformance/check-golden.mjs --jobs 4
+
   site:
     name: site
     timeout-minutes: 15
