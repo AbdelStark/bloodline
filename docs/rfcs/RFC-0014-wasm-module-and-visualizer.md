@@ -118,6 +118,10 @@ Code in the guides is compiled in CI. The `bloodtorch` example is a sketch again
 
 `site/` is currently listed in `.gitignore`; that entry must be replaced by the build output directory, `site-dist/`.
 
+### Interim site
+
+Until M5 a smaller site is published. It has a landing page, guides, and every page of the specification and the RFCs. `site/build.mjs` renders them with a small renderer of its own and no dependency, and it fails on a broken link. It writes to `site/dist`. The front page draws recorded runs of the executable Lean model, written by `site/emit/Emit.lean` in CI, because the Blood engine and its module do not exist yet. There is no visualizer, no share link and no benchmark. The site is published after the jobs that exist. The design above replaces it.
+
 ### Security
 
 URL parameters are untrusted. They are parsed by the strict codec of RFC-0006, never inserted as HTML, and passed to a module that has no imports and so no capabilities. The page sends a Content-Security-Policy through a `meta` element: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'`. No analytics, no third-party requests.
