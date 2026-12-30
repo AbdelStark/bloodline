@@ -2,16 +2,16 @@
 
 | Term | Meaning |
 |---|---|
-| Anchor | The second copy of the signing high-water mark, assumed safe from rollback when the first is not (RFC-0010) |
-| Armed | Said of a node that will crash after a given number of further visible operations (RFC-0003) |
-| Batch | Records written to the log together and made durable by one fsync (RFC-0005) |
+| Anchor | The second copy of the signing high-water mark, assumed safe from rollback when the first is not ([RFC-0010](../rfcs/RFC-0010-vein-recovery.md)) |
+| Armed | Said of a node that will crash after a given number of further visible operations ([RFC-0003](../rfcs/RFC-0003-scheduler-and-fault-engine.md)) |
+| Batch | Records written to the log together and made durable by one fsync ([RFC-0005](../rfcs/RFC-0005-linear-tokens-and-wal.md)) |
 | Capability | A host facility a Blood package may use, listed in `caps` in its manifest |
 | Chaos config | See Config |
-| Config | The 80-byte description of protocol, bug mode, budget and fault rates (RFC-0006) |
-| Conformance | Byte equality of logs from the Lean, native and wasm engines (RFC-0012) |
+| Config | The 80-byte description of protocol, bug mode, budget and fault rates ([RFC-0006](../rfcs/RFC-0006-event-log-and-config-codec.md)) |
+| Conformance | Byte equality of logs from the Lean, native and wasm engines ([RFC-0012](../rfcs/RFC-0012-conformance-and-change-isolation.md)) |
 | Crash | Loss of power on one node. Volatile state is lost; pending fragments meet their fates. Also the Blood error type that reports it. |
 | Dead | State of an incarnation between its crash and the end of its current handler |
-| Draw | A 64-bit pseudorandom value that is a function of seed, identifier and lane (RFC-0002) |
+| Draw | A 64-bit pseudorandom value that is a function of seed, identifier and lane ([RFC-0002](../rfcs/RFC-0002-keyed-randomness.md)) |
 | Durable image | The bytes of a file that survive any crash |
 | Epoch | A fixed interval of simulated time, 500 ms in the named profiles, to which partitions, crashes and jumps are assigned |
 | Event | An entry in the queue: a boot, message delivery, timer, request, epoch start, crash or clock jump |
@@ -28,11 +28,11 @@
 | Layer | A Blood implementation of a service |
 | Lease | A leader's time-limited right to serve reads locally |
 | Linear type | A type whose values must be consumed exactly once |
-| Monitor | A checker that reads records as they are appended (RFC-0007) |
+| Monitor | A checker that reads records as they are appended ([RFC-0007](../rfcs/RFC-0007-online-monitors.md)) |
 | Observation | A fact a protocol reports through `Probe` |
 | Oracle | The specification, golden table, seeds and fixtures that implementations are compared with |
 | Pending | Written but not fsynced |
-| Plan | A file with config, seed and a fault list that replays a shrunk failure (RFC-0008) |
+| Plan | A file with config, seed and a fault list that replays a shrunk failure ([RFC-0008](../rfcs/RFC-0008-trace-shrinker.md)) |
 | Profile | A named config: `calm`, `default` or `storm` |
 | Protocol | The code under test, a layer for the `Protocol` service |
 | Record | A 32-byte entry in the event log |

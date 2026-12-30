@@ -15,8 +15,8 @@ This section lists what users may depend on. Signatures are in the RFCs; this is
 | `Monitor`, `Builtin`, `Observation`, `Violation` | service, layer, types | stable in 0.1.x | [RFC-0007](../rfcs/RFC-0007-online-monitors.md#interface) |
 | `shrink`, `ShrinkOptions`, `ShrinkResult` | function, types | stable in 0.1.x | [RFC-0008](../rfcs/RFC-0008-trace-shrinker.md#interface) |
 | `draw`, `below`, `chance` | functions | normative | [RFC-0002](../rfcs/RFC-0002-keyed-randomness.md#draw-function) |
-| `examples/` packages | | none; read, copy, do not depend | RFC-0009, RFC-0010 |
-| `live/` package | | none | RFC-0001 |
+| `examples/` packages | | none; read, copy, do not depend | [RFC-0009](../rfcs/RFC-0009-raft-reference.md), [RFC-0010](../rfcs/RFC-0010-vein-recovery.md) |
+| `live/` package | | none | [RFC-0001](../rfcs/RFC-0001-effect-boundary.md) |
 
 Everything else is `priv`. Blood treats an item with neither `pub` nor `priv` as public, so `core/` marks every item explicitly, and source gate G-VIS checks it.
 
@@ -52,11 +52,11 @@ Commands, options, JSON schemas and exit codes: [RFC-0013](../rfcs/RFC-0013-comm
 
 | Format | Version field | Defined in |
 |---|---|---|
-| Config bytes, share links | byte 0 | RFC-0006 |
-| Event log | header `u16` | RFC-0006 |
-| Plan file | `bloodline.plan/1` | RFC-0008 |
-| Run report | `bloodline.run/1` | RFC-0013 |
-| Benchmark result | `bloodline.bench/1` | RFC-0015 |
+| Config bytes, share links | byte 0 | [RFC-0006](../rfcs/RFC-0006-event-log-and-config-codec.md#config-version-1-80-bytes) |
+| Event log | header `u16` | [RFC-0006](../rfcs/RFC-0006-event-log-and-config-codec.md#log-header-96-bytes) |
+| Plan file | `bloodline.plan/1` | [RFC-0008](../rfcs/RFC-0008-trace-shrinker.md#plan-file) |
+| Run report | `bloodline.run/1` | [RFC-0013](../rfcs/RFC-0013-command-line.md#json-output) |
+| Benchmark result | `bloodline.bench/1` | [RFC-0015](../rfcs/RFC-0015-benchmarks.md#result-document) |
 
 ## Compatibility promise
 

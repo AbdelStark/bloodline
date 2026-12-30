@@ -17,6 +17,8 @@ From `parity/`, on an Apple M4 Max, single run, indicative only: 1,000,000 handl
 
 The wasm module was linked with a substitute Clang and `wasm-ld` from another LLVM distribution, because Apple's Clang lacks the wasm32 backend. CI uses the Ubuntu packages, which this check did not cover.
 
+**RISK: Ubuntu 24.04 wasm32 link step unverified.** The local parity check used a non-Apple LLVM distribution rather than the Ubuntu 24.04 `clang-18` / `lld-18` packages specified for CI. Resolution: validate `blood build --target wasm32-unknown-unknown --emit cdylib` on `ubuntu-24.04` in the M0 CI skeleton job before M2 wasm work begins.
+
 ## Findings that changed the design
 
 - Traits cannot declare `needs`, so a protocol under test is a service (RFC-0001).

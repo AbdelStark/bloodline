@@ -32,8 +32,8 @@ There is no coverage percentage target. Each rule in an RFC has a test, and the 
 | FR1 seed determinism | Conformance native and wasm; `replay` double run; `DiskImage` records |
 | FR2 effect purity | `caps: []`; G-AMBIENT; compile-fail cases |
 | FR3 disk semantics | Exhaustive fate test; DISK-1 to 3; conformance |
-| FR4 linear cleanup | Compile-fail table in RFC-0005 |
-| FR5 online monitors | RFC-0007 unit tests; planted bugs; custom monitor test |
+| FR4 linear cleanup | Compile-fail table in [RFC-0005](../rfcs/RFC-0005-linear-tokens-and-wal.md#testing-strategy) |
+| FR5 online monitors | [RFC-0007](../rfcs/RFC-0007-online-monitors.md#testing-strategy) unit tests; planted bugs; custom monitor test |
 | FR6 no unsafe | G-UNSAFE; `caps` |
 | FR7 proofs | `lake build`; axiom audit |
 | FR8 parity and isolation | Conformance with Lean; isolation check |

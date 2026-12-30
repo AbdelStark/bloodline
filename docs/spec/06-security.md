@@ -48,7 +48,7 @@ The project has none in v0.1. Deployment uses a short-lived identity token issue
 
 - `core/`, `examples/` and `wasm/` have no dependencies outside the Blood standard library. `verify` is a test dependency.
 - The Lean package has no dependencies.
-- The site build has one package dependency, locked by hash.
+- The site build has one package dependency (`marked` 15.x), locked by hash in `site/package-lock.json`. `playwright` (with Chromium and Firefox) is used only in CI browser tests and is never bundled into the static site.
 - Releases include checksums and provenance.
 
 ## Reporting
