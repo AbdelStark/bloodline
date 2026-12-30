@@ -119,6 +119,7 @@ export default {
       ['site/docs/faults-and-monitors.md', 'faults-and-monitors'], ['site/docs/lean-specification.md', 'lean-specification'],
       ['site/docs/status.md', 'status'], ['CONTRIBUTING.md', 'contributing'], ['SECURITY.md', 'security'],
     ] },
+    { title: 'Developer guides', folder: 'docs/guide', out: 'guide' },
     { title: 'Specification', folder: 'docs/spec', out: 'spec' },
     { title: 'Design records', folder: 'docs/rfcs', out: 'rfcs' },
     { title: 'Reference', pages: [['CHANGELOG.md', 'changelog']] },
