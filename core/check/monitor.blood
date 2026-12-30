@@ -24,65 +24,155 @@ pub fn MonitorSet.echo() -> MonitorSet {
     MonitorSet.Echo
 }
 
+/// Rolling FNV-1a shadow-log prefix hash (RFC-0007#state-and-algorithms, `Monitor.lean:100`):
+/// `fnv1a(LE(prev: u64) ++ LE(term: u32) ++ LE(digest: u64))`.
+priv fn shadow_prefix_hash(prev: u64, term: u32, digest: u64) -> u64 {
+    let buf: [u8; 20] = [0u8; 20]
+    for i in 0u64..8u64 {
+        buf[i] = ((prev >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    buf[8] = (term & 0xFFu32).to_u8()
+    buf[9] = ((term >> 8u32) & 0xFFu32).to_u8()
+    buf[10] = ((term >> 16u32) & 0xFFu32).to_u8()
+    buf[11] = ((term >> 24u32) & 0xFFu32).to_u8()
+    for i in 0u64..8u64 {
+        buf[12u64 + i] = ((digest >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    fnv1a64(buf)
+}
+
 @derive(Copy, Eq, Show)
+priv struct ShadowEntry {
+    term: u32,
+    digest: u64,
+    prefix_hash: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct CommittedEntry {
+    term: u32,
+    digest: u64,
+    prefix_hash: u64,
+    commit_term: u32,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PrefixKey {
+    index: u64,
+    term: u32,
+}
+
 priv struct BuiltinNodeView {
-    shadow_len: u64,
+    shadow_log: Vec<ShadowEntry>,
     leader_term: Option<u32>,
+}
+
+priv fn empty_node_view() -> BuiltinNodeView {
+    BuiltinNodeView {
+        shadow_log: Vec.new<ShadowEntry>(),
+        leader_term: Option.None<u32>,
+    }
+}
+
+priv fn make_empty_nodes() -> Vec<BuiltinNodeView> {
+    let v = Vec.new<BuiltinNodeView>()
+    for _i in 0u64..8u64 {
+        v.push(empty_node_view())
+    }
+    v
 }
 
 priv struct BuiltinState {
     set: MonitorSet,
-    nodes: [BuiltinNodeView; 8],
-    committed_len: u64,
-    seen_requests: Vec<u32>,
+    nodes: Vec<BuiltinNodeView>,
+    elected_by_term: std.Map<u32, u8>,
+    seen_prefixes: std.Map<PrefixKey, u64>,
+    committed: Vec<CommittedEntry>,
+    highest_acked: u64,
+    seen_requests: std.Map<u32, u64>,
 }
 
 priv fn BuiltinState.new(set: MonitorSet) -> BuiltinState {
-    let empty_node = BuiltinNodeView {
-        shadow_len: 0u64,
-        leader_term: Option.None<u32>,
-    }
     BuiltinState {
         set,
-        nodes: [empty_node; 8],
-        committed_len: 0u64,
-        seen_requests: Vec.new<u32>(),
+        nodes: make_empty_nodes(),
+        elected_by_term: std.Map.new<u32, u8>(),
+        seen_prefixes: std.Map.new<PrefixKey, u64>(),
+        committed: Vec.new<CommittedEntry>(),
+        highest_acked: 0u64,
+        seen_requests: std.Map.new<u32, u64>(),
     }
 }
 
 priv fn BuiltinState.reset(mut st: BuiltinState) {
-    let empty_node = BuiltinNodeView {
-        shadow_len: 0u64,
-        leader_term: Option.None<u32>,
-    }
-    for i in 0u64..8u64 {
-        st.nodes[i] = empty_node
-    }
-    st.committed_len = 0u64
-    st.seen_requests = Vec.new<u32>()
+    st.nodes = make_empty_nodes()
+    st.elected_by_term = std.Map.new<u32, u8>()
+    st.seen_prefixes = std.Map.new<PrefixKey, u64>()
+    st.committed = Vec.new<CommittedEntry>()
+    st.highest_acked = 0u64
+    st.seen_requests = std.Map.new<u32, u64>()
 }
 
-priv fn seen_req_contains(reqs: [u32], id: u32) -> bool {
-    for x in reqs {
-        if x == id {
-            return true
-        }
-    }
-    false
+priv fn mk_viol(kind: ViolationKind, node: u8, aux: u32, a: u64, b: u64) -> Option<Violation> {
+    Option.Some(Violation { kind, node, aux, a, b })
 }
 
 priv fn mk_malformed(node: u8, aux: u32, a: u64, b: u64) -> Option<Violation> {
-    Option.Some(Violation {
-        kind: ViolationKind.MalformedObservation,
-        node,
-        aux,
-        a,
-        b,
-    })
+    mk_viol(ViolationKind.MalformedObservation, node, aux, a, b)
+}
+
+/// Highest 1-based committed index whose `commit_term < elected_term`, or `0` if none.
+priv fn highest_committed_below(committed: [CommittedEntry], elected_term: u32) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < committed.len() {
+        if committed[i].commit_term < elected_term {
+            best = i + 1u64
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Check V4 (`CommittedEntryLost`): every committed entry at `1..=hi` must match `shadow`
+/// in rolling `prefix_hash`.
+priv fn check_leader_completeness(
+    node: u8,
+    elected_term: u32,
+    shadow: [ShadowEntry],
+    committed: [CommittedEntry],
+) -> Option<Violation> {
+    let hi = highest_committed_below(committed, elected_term)
+    if hi == 0u64 {
+        return Option.None<Violation>
+    }
+    let idx: u64 = 0u64
+    while idx < hi {
+        let ce = committed[idx]
+        if idx >= shadow.len() || shadow[idx].prefix_hash != ce.prefix_hash {
+            return mk_viol(
+                ViolationKind.CommittedEntryLost,
+                node,
+                elected_term,
+                idx + 1u64,
+                ce.digest,
+            )
+        }
+        idx += 1u64
+    }
+    Option.None<Violation>
+}
+
+priv fn truncate_shadow(mut log: Vec<ShadowEntry>, keep: u64) {
+    while log.len() > keep {
+        match try log.pop() {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
 }
 
 priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violation> {
-    let _ = st.set
     match r.kind {
         .Epoch => {
             if r.a == 0u64 {
@@ -93,10 +183,7 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
         .Boot => {
             let idx = r.node.to_u64()
             if idx < 8u64 {
-                st.nodes[idx] = BuiltinNodeView {
-                    shadow_len: 0u64,
-                    leader_term: Option.None<u32>,
-                }
+                st.nodes[idx] = empty_node_view()
             }
             Option.None<Violation>
         },
@@ -109,8 +196,9 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
         },
         .Request => {
             let req_id = r.a.to_u32()
-            if !seen_req_contains(st.seen_requests, req_id) {
-                st.seen_requests.push(req_id)
+            match try st.seen_requests.get(req_id) {
+                .Ok(_) => {},
+                .Err(_) => st.seen_requests.insert(req_id, st.highest_acked),
             }
             Option.None<Violation>
         },
@@ -122,9 +210,29 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
             }
             match r.tag {
                 1u8 => {
-                    // LeaderElected
-                    st.nodes[idx].leader_term = Option.Some(r.aux)
-                    Option.None<Violation>
+                    // LeaderElected: V1 TwoLeaders + V4 CommittedEntryLost
+                    let t = r.aux
+                    st.nodes[idx].leader_term = Option.Some(t)
+                    if st.set != MonitorSet.Raft {
+                        return Option.None<Violation>
+                    }
+                    match try st.elected_by_term.get(t) {
+                        .Ok(other) => {
+                            if other != node {
+                                return mk_viol(
+                                    ViolationKind.TwoLeaders,
+                                    node,
+                                    t,
+                                    0u64,
+                                    other.to_u64(),
+                                )
+                            }
+                        },
+                        .Err(_) => {
+                            st.elected_by_term.insert(t, node)
+                        },
+                    }
+                    check_leader_completeness(node, t, st.nodes[idx].shadow_log, st.committed)
                 },
                 2u8 => {
                     // SteppedDown
@@ -132,58 +240,132 @@ priv fn BuiltinState.step(mut st: BuiltinState, r: LogRecord) -> Option<Violatio
                     Option.None<Violation>
                 },
                 3u8 => {
-                    // EntryAppended (OBS-3: indices start at 1 and are contiguous)
-                    let expected = st.nodes[idx].shadow_len + 1u64
-                    if r.a != expected {
-                        mk_malformed(node, r.aux, r.a, expected)
+                    // EntryAppended: OBS-3 contiguity + V2 LogMismatch
+                    let term = r.aux
+                    let index = r.a
+                    let digest = r.b
+                    let slen = st.nodes[idx].shadow_log.len()
+                    let expected = slen + 1u64
+                    if index != expected {
+                        return mk_malformed(node, term, index, expected)
+                    }
+                    let prev_pref = if slen == 0u64 {
+                        0u64
                     } else {
-                        st.nodes[idx].shadow_len = expected
-                        Option.None<Violation>
+                        st.nodes[idx].shadow_log[slen - 1u64].prefix_hash
+                    }
+                    let pref = shadow_prefix_hash(prev_pref, term, digest)
+                    st.nodes[idx].shadow_log.push(ShadowEntry {
+                        term,
+                        digest,
+                        prefix_hash: pref,
+                    })
+                    if st.set != MonitorSet.Raft {
+                        return Option.None<Violation>
+                    }
+                    let key = PrefixKey { index, term }
+                    match try st.seen_prefixes.get(key) {
+                        .Ok(first_pref) => {
+                            if first_pref != pref {
+                                mk_viol(ViolationKind.LogMismatch, node, term, index, first_pref)
+                            } else {
+                                Option.None<Violation>
+                            }
+                        },
+                        .Err(_) => {
+                            st.seen_prefixes.insert(key, pref)
+                            Option.None<Violation>
+                        },
                     }
                 },
                 4u8 => {
                     // LogTruncated
                     let from_idx = r.a
-                    let max_from = st.nodes[idx].shadow_len + 1u64
+                    let max_from = st.nodes[idx].shadow_log.len() + 1u64
                     if from_idx < 1u64 || from_idx > max_from {
-                        mk_malformed(node, 0u32, from_idx, max_from)
-                    } else {
-                        st.nodes[idx].shadow_len = from_idx - 1u64
-                        Option.None<Violation>
+                        return mk_malformed(node, 0u32, from_idx, max_from)
                     }
+                    let keep = from_idx - 1u64
+                    truncate_shadow(mut st.nodes[idx].shadow_log, keep)
+                    Option.None<Violation>
                 },
                 5u8 => {
-                    // EntryCommitted (OBS-3 & OBS-4: first commit for an index must come from a current leader)
+                    // EntryCommitted: OBS-3, OBS-4, and V3 CommitDivergence
+                    let term = r.aux
                     let index = r.a
+                    let digest = r.b
                     if index < 1u64 {
-                        mk_malformed(node, r.aux, index, 1u64)
-                    } else if index <= st.committed_len {
-                        Option.None<Violation>
-                    } else {
-                        let expected = st.committed_len + 1u64
-                        if index != expected {
-                            mk_malformed(node, r.aux, index, expected)
-                        } else if st.nodes[idx].leader_term is .None {
-                            mk_malformed(node, r.aux, index, 0u64)
-                        } else {
-                            st.committed_len = expected
-                            Option.None<Violation>
+                        return mk_malformed(node, term, index, 1u64)
+                    }
+                    let clen = st.committed.len()
+                    if index <= clen {
+                        if st.set != MonitorSet.Raft {
+                            return Option.None<Violation>
                         }
+                        let existing = st.committed[index - 1u64]
+                        if existing.term != term || existing.digest != digest {
+                            return mk_viol(
+                                ViolationKind.CommitDivergence,
+                                node,
+                                term,
+                                index,
+                                existing.digest,
+                            )
+                        }
+                        return Option.None<Violation>
+                    }
+                    let expected = clen + 1u64
+                    if index != expected {
+                        return mk_malformed(node, term, index, expected)
+                    }
+                    match st.nodes[idx].leader_term {
+                        .None => mk_malformed(node, term, index, 0u64),
+                        .Some(c_term) => {
+                            let prev_pref = if clen == 0u64 {
+                                0u64
+                            } else {
+                                st.committed[clen - 1u64].prefix_hash
+                            }
+                            let pref = shadow_prefix_hash(prev_pref, term, digest)
+                            st.committed.push(CommittedEntry {
+                                term,
+                                digest,
+                                prefix_hash: pref,
+                                commit_term: c_term,
+                            })
+                            Option.None<Violation>
+                        },
                     }
                 },
                 6u8 => {
-                    // RequestAcked (unknown request or uncommitted index -> MalformedObservation)
+                    // RequestAcked: malformed check + V6 OrderViolation
                     let req_id = r.aux
                     let index = r.a
-                    if !seen_req_contains(st.seen_requests, req_id) {
-                        mk_malformed(node, req_id, index, 0u64)
-                    } else if index < 1u64 || index > st.committed_len {
-                        mk_malformed(node, req_id, index, st.committed_len)
+                    let clen = st.committed.len()
+                    match try st.seen_requests.get(req_id) {
+                        .Err(_) => mk_malformed(node, req_id, index, 0u64),
+                        .Ok(min_before) => if index < 1u64 || index > clen {
+                            mk_malformed(node, req_id, index, clen)
+                        } else if st.set == MonitorSet.Raft && index <= min_before {
+                            mk_viol(ViolationKind.OrderViolation, node, req_id, index, min_before)
+                        } else {
+                            if index > st.highest_acked {
+                                st.highest_acked = index
+                            }
+                            Option.None<Violation>
+                        },
+                    }
+                },
+                7u8 => {
+                    // ReadServed: V5 StaleRead
+                    let req_id = r.aux
+                    let applied = r.a
+                    if st.set == MonitorSet.Raft && applied < st.highest_acked {
+                        mk_viol(ViolationKind.StaleRead, node, req_id, applied, st.highest_acked)
                     } else {
                         Option.None<Violation>
                     }
                 },
-                7u8 => Option.None<Violation>,
                 8u8 => Option.None<Violation>,
                 9u8 => Option.None<Violation>,
                 _ => mk_malformed(node, r.aux, r.a, r.tag.to_u64()),
@@ -202,7 +384,8 @@ priv fn builtin_slot_free(move st: std.sync.Shared<std.sync.Mutex<BuiltinState>>
 }
 
 /// Built-in online safety monitor layer (RFC-0007#interface).
-/// Checks `MalformedObservation` for all sets; protocol safety checks V1..V7 land in #47/#48.
+/// Checks `MalformedObservation` for all sets, and V1..V6 (`TwoLeaders`, `LogMismatch`,
+/// `CommitDivergence`, `CommittedEntryLost`, `StaleRead`, `OrderViolation`) when `MonitorSet.Raft` is active.
 pub layer Builtin(set: MonitorSet): Monitor {
     let st: std.sync.Shared<std.sync.Mutex<BuiltinState>> = builtin_slot_new(set)
     defer builtin_slot_free(move st)

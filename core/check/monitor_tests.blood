@@ -200,3 +200,194 @@ test "Builtin detects OBS-3, OBS-4, unknown request ack, and unknown observation
         })
     }
 }
+
+test "V1 TwoLeaders trigger and near-miss (shared monitor_cases.tsv fixtures)" {
+    // Trigger: node 0 elected in term 1, then node 1 elected in term 1 -> TwoLeaders.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        let v = Monitor.observe(rec_observe(2u64, 1u8, 1u8, 1u32, 0u64, 0u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.TwoLeaders,
+            node: 1u8,
+            aux: 1u32,
+            a: 0u64,
+            b: 0u64,
+        })
+    }
+
+    // Near-miss: node 0 elected in term 1, node 1 elected in term 2 -> ok.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 1u8, 1u8, 2u32, 0u64, 0u64)) is .None
+    }
+
+    // Gating: MonitorSet.echo() does not trigger V1.
+    provide { Builtin(MonitorSet.echo()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 1u8, 1u8, 1u32, 0u64, 0u64)) is .None
+    }
+}
+
+test "V2 LogMismatch detects prefix divergence two entries earlier and passes near-miss" {
+    // Trigger (monitor_cases.tsv `log_mismatch_trigger`):
+    // Node 0 appends (idx 1, term 1, d=100), (idx 2, term 1, d=200), (idx 3, term 3, d=300).
+    // Node 1 appends (idx 1, term 2, d=999), (idx 2, term 2, d=200), (idx 3, term 3, d=300).
+    // They agree at (index=3, term=3, digest=300) but differ 2 entries earlier -> LogMismatch!
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 3u8, 1u32, 1u64, 100u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 3u8, 1u32, 2u64, 200u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 3u32, 3u64, 300u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 1u8, 3u8, 2u32, 1u64, 999u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 1u8, 3u8, 2u32, 2u64, 200u64)) is .None
+        let v = Monitor.observe(rec_observe(6u64, 1u8, 3u8, 3u32, 3u64, 300u64))
+        match v {
+            .Some(viol) => {
+                assert viol.kind == ViolationKind.LogMismatch
+                assert viol.node == 1u8
+                assert viol.aux == 3u32
+                assert viol.a == 3u64
+            },
+            .None => assert false,
+        }
+    }
+
+    // Near-miss (monitor_cases.tsv `log_mismatch_nearmiss`): identical prefixes pass.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 3u8, 1u32, 1u64, 100u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 3u8, 1u32, 2u64, 200u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 2u32, 3u64, 300u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 1u8, 3u8, 1u32, 1u64, 100u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 1u8, 3u8, 1u32, 2u64, 200u64)) is .None
+        assert Monitor.observe(rec_observe(6u64, 1u8, 3u8, 2u32, 3u64, 300u64)) is .None
+    }
+}
+
+test "V3 CommitDivergence trigger and near-miss (shared monitor_cases.tsv fixtures)" {
+    // Trigger: node 0 commits (idx 1, term 1, d=111), node 1 commits (idx 1, term 1, d=222) -> CommitDivergence.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        let v = Monitor.observe(rec_observe(3u64, 1u8, 5u8, 1u32, 1u64, 222u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.CommitDivergence,
+            node: 1u8,
+            aux: 1u32,
+            a: 1u64,
+            b: 111u64,
+        })
+    }
+
+    // Near-miss: node 1 commits the same (idx 1, term 1, d=111) -> ok.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 1u8, 5u8, 1u32, 1u64, 111u64)) is .None
+    }
+}
+
+test "V4 CommittedEntryLost trigger and late lower-term leader near-miss" {
+    // Trigger (monitor_cases.tsv `committed_entry_lost_trigger`):
+    // Node 0 elected in term 1, appends & commits (idx 1, term 1, d=111).
+    // Node 1 elected in term 2 without idx 1 -> CommittedEntryLost.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        let v = Monitor.observe(rec_observe(4u64, 1u8, 1u8, 2u32, 0u64, 0u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.CommittedEntryLost,
+            node: 1u8,
+            aux: 2u32,
+            a: 1u64,
+            b: 111u64,
+        })
+    }
+
+    // Near-miss (monitor_cases.tsv `committed_entry_lost_nearmiss`):
+    // Node 0 elected in term 3, appends & commits (idx 1, term 3, d=111).
+    // Late leader node 1 elected in lower term 2 does NOT need term-3 commits -> ok!
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 3u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 3u8, 3u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 5u8, 3u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 1u8, 1u8, 2u32, 0u64, 0u64)) is .None
+    }
+
+    // LogTruncated + re-append keeps shadow log in sync for leader completeness.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_observe(1u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        // Node 1 has uncommitted entry from term 2 at idx 1, truncates from 1, appends (1, 1, 111), elected in term 3 -> ok!
+        assert Monitor.observe(rec_observe(4u64, 1u8, 3u8, 2u32, 1u64, 999u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 1u8, 4u8, 0u32, 1u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(6u64, 1u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(7u64, 1u8, 1u8, 3u32, 0u64, 0u64)) is .None
+    }
+}
+
+test "V5 StaleRead trigger and exact highest_acked near-miss (shared monitor_cases.tsv)" {
+    // Trigger (`stale_read_trigger`): ack at index 1, ReadServed with applied=0 -> StaleRead.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_request(1u64, 0u8, 10u64, 42u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 0u8, 6u8, 10u32, 1u64, 0u64)) is .None
+        let v = Monitor.observe(rec_observe(6u64, 0u8, 7u8, 11u32, 0u64, 0u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.StaleRead,
+            node: 0u8,
+            aux: 11u32,
+            a: 0u64,
+            b: 1u64,
+        })
+    }
+
+    // Near-miss (`stale_read_nearmiss`): ReadServed at exact highest_acked=1 -> ok.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_request(1u64, 0u8, 10u64, 42u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 0u8, 6u8, 10u32, 1u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(6u64, 0u8, 7u8, 11u32, 1u64, 0u64)) is .None
+    }
+}
+
+test "V6 OrderViolation trigger and near-miss (shared monitor_cases.tsv)" {
+    // Trigger (`order_violation_trigger`): req 10 acked at idx 2, then req 11 issued and acked at idx 2 <= 2 -> OrderViolation.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_request(1u64, 0u8, 10u64, 1u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 0u8, 3u8, 1u32, 2u64, 222u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(6u64, 0u8, 5u8, 1u32, 2u64, 222u64)) is .None
+        assert Monitor.observe(rec_observe(7u64, 0u8, 6u8, 10u32, 2u64, 0u64)) is .None
+        assert Monitor.observe(rec_request(8u64, 0u8, 11u64, 2u64)) is .None
+        let v = Monitor.observe(rec_observe(9u64, 0u8, 6u8, 11u32, 2u64, 0u64))
+        assert v == Option.Some(Violation {
+            kind: ViolationKind.OrderViolation,
+            node: 0u8,
+            aux: 11u32,
+            a: 2u64,
+            b: 2u64,
+        })
+    }
+
+    // Near-miss (`order_violation_nearmiss`): req 11 issued after idx 2 acked, acked at idx 3 > 2 -> ok.
+    provide { Builtin(MonitorSet.raft()) } {
+        assert Monitor.observe(rec_request(1u64, 0u8, 10u64, 1u64)) is .None
+        assert Monitor.observe(rec_observe(2u64, 0u8, 1u8, 1u32, 0u64, 0u64)) is .None
+        assert Monitor.observe(rec_observe(3u64, 0u8, 3u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(4u64, 0u8, 3u8, 1u32, 2u64, 222u64)) is .None
+        assert Monitor.observe(rec_observe(5u64, 0u8, 3u8, 1u32, 3u64, 333u64)) is .None
+        assert Monitor.observe(rec_observe(6u64, 0u8, 5u8, 1u32, 1u64, 111u64)) is .None
+        assert Monitor.observe(rec_observe(7u64, 0u8, 5u8, 1u32, 2u64, 222u64)) is .None
+        assert Monitor.observe(rec_observe(8u64, 0u8, 5u8, 1u32, 3u64, 333u64)) is .None
+        assert Monitor.observe(rec_observe(9u64, 0u8, 6u8, 10u32, 2u64, 0u64)) is .None
+        assert Monitor.observe(rec_request(10u64, 0u8, 11u64, 2u64)) is .None
+        assert Monitor.observe(rec_observe(11u64, 0u8, 6u8, 11u32, 3u64, 0u64)) is .None
+    }
+}
