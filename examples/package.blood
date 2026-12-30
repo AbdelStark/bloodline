@@ -1,0 +1,8 @@
+Package {
+    name: "bloodline_examples"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodline", caps: [] }
+    ]
+}

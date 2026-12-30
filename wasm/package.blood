@@ -1,0 +1,10 @@
+Package {
+    name: "bloodline_wasm"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bl_*"] }
+    deps: [
+        Dep { name: "bloodline", caps: [] }
+        Dep { name: "bloodline_examples", caps: [] }
+    ]
+}
