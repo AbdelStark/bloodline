@@ -35,28 +35,28 @@ priv layer ThreeOpProtocol(
     }
 
     fn on_request(node: NodeId, id: u32, arg: u64) fails { Crash } {
-        let _ = node
         let _ = id
         let _ = arg
+        let peer: NodeId = if node == 0u8 { 1u8 } else { 0u8 }
         let data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
         if swallow_crash {
             let r1 = try Disk.write(0u8, 0u64, data)
             if r1 is .Err(_) {
                 // INV-DEAD: subsequent visible ops must also fail and have no effect.
                 let r2 = try Disk.fsync(0u8)
-                let r3 = try Net.send(1u8, data)
+                let r3 = try Net.send(peer, data)
                 if r2 is .Err(_) && r3 is .Err(_) {
                     std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.swallowed_extra_failed += 1u64 }
                 }
                 return
             }
             let _ = try Disk.fsync(0u8)
-            let _ = try Net.send(1u8, data)
+            let _ = try Net.send(peer, data)
             return
         }
         Disk.write(0u8, 0u64, data)?
         Disk.fsync(0u8)?
-        Net.send(1u8, data)?
+        Net.send(peer, data)?
         std.sync.Shared.with_mutex<CrashToyStats, ()>(st) { mut s => s.reqs_finished += 1u64 }
     }
 

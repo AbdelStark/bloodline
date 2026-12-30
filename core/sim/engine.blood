@@ -442,6 +442,28 @@ priv fn World.check_crash_point(mut w: World, node: u8) -> Option<Crash> {
     }
 }
 
+priv fn is_link_blocked(blocked: u64, src: u8, dst: u8) -> bool {
+    let bit = src.to_u64() * 8u64 + dst.to_u64()
+    ((blocked >> bit) & 1u64) != 0u64
+}
+
+priv fn compute_partition_blocked(nodes: u64, mask: u64, asym: bool) -> u64 {
+    let acc: u64 = 0u64
+    for src in 0u64..nodes {
+        let src_in = ((mask >> src) & 1u64) != 0u64
+        for dst in 0u64..nodes {
+            let dst_in = ((mask >> dst) & 1u64) != 0u64
+            if src_in && !dst_in {
+                acc = acc | (1u64 << (src * 8u64 + dst))
+                if !asym {
+                    acc = acc | (1u64 << (dst * 8u64 + src))
+                }
+            }
+        }
+    }
+    acc
+}
+
 /// Outcome of dispatching an `ArmCrash` event.
 @derive(Copy, Eq, Show)
 pub enum ArmCrashOutcome {
@@ -461,7 +483,7 @@ pub service SimCore {
     fn seed() -> u64
     fn epoch_us() -> u32
     fn client_interval_us() -> u32
-    fn set_epoch_state(e: u64, blocked: u64)
+    fn begin_epoch(e: u64) -> Vec<LogRecord>
     fn schedule_epoch_crashes(e: u64)
     fn handle_arm_crash(node: u8, fault: u64, countdown: u32) -> ArmCrashOutcome
     fn is_node_dead(node: u8) -> bool
@@ -476,7 +498,7 @@ pub service SimCore {
     fn note_violation(v: Violation)
     fn is_violated() -> bool
     fn finish(reason: EndReason) -> RunResult
-    fn net_send(to: NodeId, payload: [u8]) fails { Crash }
+    fn net_send(to: NodeId, payload: [u8]) -> Vec<LogRecord> fails { Crash }
     fn disk_write(file: FileId, offset: u64, bytes: [u8]) -> LogRecord fails { Crash }
     fn disk_fsync(file: FileId) -> LogRecord fails { Crash }
     fn disk_read(file: FileId, offset: u64, len: u64) -> Vec<u8>
@@ -568,10 +590,26 @@ pub layer SimCoreLayer(): SimCore {
         std.sync.Shared.with_mutex<World, u32>(st) { mut w => w.cfg.client_interval_us }
     }
 
-    fn set_epoch_state(e: u64, blocked: u64) {
-        std.sync.Shared.with_mutex<World, ()>(st) { mut w =>
+    fn begin_epoch(e: u64) -> Vec<LogRecord> {
+        std.sync.Shared.with_mutex<World, Vec<LogRecord>>(st) { mut w =>
             w.current_epoch = e
-            w.blocked = blocked
+            w.blocked = 0u64
+            let recs = Vec.new<LogRecord>()
+            let n_nodes = w.cfg.nodes.to_u64()
+            if e > 0u64 && n_nodes >= 2u64 {
+                let part_id = id_partition(e)
+                if fault_fires(w.seed, w.filter, part_id, w.cfg.partition_ppm) {
+                    let span = (1u64 << n_nodes) - 2u64
+                    let mask = 1u64 + below(draw(w.seed, part_id, 1u64), span)
+                    let asym = chance(draw(w.seed, part_id, 2u64), w.cfg.partition_asym_ppm)
+                    let blk = compute_partition_blocked(n_nodes, mask, asym)
+                    w.blocked = blk
+                    w.faults.push(FiredFault { id: part_id, epoch: e })
+                    recs.push(rec_fault(w.now, NO_NODE, NO_NODE, DrawKind.code(DrawKind.Partition), part_id, blk))
+                }
+            }
+            recs.push(rec_epoch(w.now, e, w.blocked))
+            recs
         }
     }
 
@@ -776,15 +814,73 @@ pub layer SimCoreLayer(): SimCore {
         }
     }
 
-    fn net_send(to: NodeId, payload: [u8]) fails { Crash } {
-        let _ = to
-        let _ = payload
-        let crashed = std.sync.Shared.with_mutex<World, Option<Crash>>(st) { mut w =>
-            World.check_crash_point(mut w, w.current)
+    fn net_send(to: NodeId, payload: [u8]) -> Vec<LogRecord> fails { Crash } {
+        assert payload.len() <= 65_535u64
+        let res = std.sync.Shared.with_mutex<World, Result<Vec<LogRecord>, Crash>>(st) { mut w =>
+            let src = w.current
+            if World.check_crash_point(mut w, src) is .Some(c) {
+                return Result.Err<Vec<LogRecord>, Crash>(c)
+            }
+            let dst: u8 = to
+            assert dst != src
+            let src_idx = src.to_u64()
+            let dst_idx = dst.to_u64()
+            let ord = w.nodes[src_idx].link_seq[dst_idx]
+            w.nodes[src_idx].link_seq[dst_idx] = ord + 1u64
+            let msg = w.next_msg
+            w.next_msg = msg + 1u64
+
+            let recs = Vec.new<LogRecord>()
+            recs.push(rec_send(w.now, src, dst, payload.len().to_u32(), msg, fnv1a64(payload)))
+
+            if is_link_blocked(w.blocked, src, dst) {
+                recs.push(rec_blocked(w.now, src, dst, msg))
+                return Result.Ok<Vec<LogRecord>, Crash>(recs)
+            }
+
+            let drop_id = id_drop(src, dst, ord)
+            if fault_fires(w.seed, w.filter, drop_id, w.cfg.drop_ppm) {
+                w.faults.push(FiredFault { id: drop_id, epoch: w.current_epoch })
+                recs.push(rec_fault(w.now, src, dst, DrawKind.code(DrawKind.Drop), drop_id, 0u64))
+                return Result.Ok<Vec<LogRecord>, Crash>(recs)
+            }
+
+            let lat_span = (w.cfg.latency_max_us - w.cfg.latency_min_us).to_u64() + 1u64
+            let lat_id = id_latency(src, dst, ord)
+            let base_delay = w.cfg.latency_min_us.to_u64() + below(draw(w.seed, lat_id, 0u64), lat_span)
+            let delay = base_delay
+
+            let reorder_id = id_reorder(src, dst, ord)
+            if fault_fires(w.seed, w.filter, reorder_id, w.cfg.reorder_ppm) {
+                let extra = 1u64 + below(draw(w.seed, reorder_id, 1u64), w.cfg.reorder_window_us.to_u64())
+                delay += extra
+                w.faults.push(FiredFault { id: reorder_id, epoch: w.current_epoch })
+                recs.push(rec_fault(w.now, src, dst, DrawKind.code(DrawKind.Reorder), reorder_id, extra))
+            }
+
+            World.push_event(mut w, w.now + delay, SimEvent.Deliver {
+                to: dst,
+                from: src,
+                msg,
+                payload: payload.to_vec(),
+            })
+
+            let dup_id = id_duplicate(src, dst, ord)
+            if fault_fires(w.seed, w.filter, dup_id, w.cfg.dup_ppm) {
+                let dup_delay = w.cfg.latency_min_us.to_u64() + below(draw(w.seed, dup_id, 1u64), lat_span)
+                w.faults.push(FiredFault { id: dup_id, epoch: w.current_epoch })
+                recs.push(rec_fault(w.now, src, dst, DrawKind.code(DrawKind.Duplicate), dup_id, dup_delay))
+                World.push_event(mut w, w.now + dup_delay, SimEvent.Deliver {
+                    to: dst,
+                    from: src,
+                    msg,
+                    payload: payload.to_vec(),
+                })
+            }
+
+            Result.Ok<Vec<LogRecord>, Crash>(recs)
         }
-        if crashed is .Some(c) {
-            fail c
-        }
+        res?
     }
 
     fn disk_write(file: FileId, offset: u64, bytes: [u8]) -> LogRecord fails { Crash } {
@@ -877,10 +973,13 @@ pub layer SimCoreLayer(): SimCore {
     }
 }
 
-/// Simulated `Net` layer backed by `SimCore`.
-pub layer SimNet(): Net needs { SimCore } {
+/// Simulated `Net` layer backed by `SimCore` and `Monitor`.
+pub layer SimNet(): Net needs { SimCore, Monitor } {
     fn send(to: NodeId, payload: [u8]) fails { Crash } {
-        SimCore.net_send(to, payload)?
+        let recs = SimCore.net_send(to, payload)?
+        for r in recs {
+            append_and_observe(r)
+        }
     }
 }
 
@@ -955,11 +1054,12 @@ priv fn finish_handler_call(node: u8, res: Result<(), Crash>) needs { Protocol, 
 priv fn dispatch_event(ev: SimEvent) needs { Protocol, Monitor, SimCore } {
     match ev {
         .Epoch { e } => {
-            SimCore.set_epoch_state(e, 0u64)
-            let now = SimCore.now()
-            append_and_observe(rec_epoch(now, e, 0u64))
+            let recs = SimCore.begin_epoch(e)
+            for r in recs {
+                append_and_observe(r)
+            }
             SimCore.schedule_epoch_crashes(e)
-            let next_t = now + SimCore.epoch_us().to_u64()
+            let next_t = SimCore.now() + SimCore.epoch_us().to_u64()
             SimCore.push_event(next_t, SimEvent.Epoch { e: e + 1u64 })
         },
         .Boot { node } => {
