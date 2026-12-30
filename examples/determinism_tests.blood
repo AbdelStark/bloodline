@@ -1,0 +1,164 @@
+namespace bloodline_examples
+
+priv fn insert_sorted_unique(mut ids: Vec<u64>, val: u64) {
+    let pos: u64 = 0u64
+    while pos < ids.len() && ids[pos] < val {
+        pos += 1u64
+    }
+    if pos < ids.len() && ids[pos] == val {
+        return
+    }
+    ids.push(val)
+    let i = ids.len() - 1u64
+    while i > pos {
+        ids[i] = ids[i - 1u64]
+        i -= 1u64
+    }
+    ids[pos] = val
+}
+
+test "1,000 Echo seeds are deterministic across repeated runs and match pinned cross-process hash" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Default)
+    cfg.nodes = 3u8
+    cfg.max_events = 200u32
+
+    let combined_hash: u64 = 14695981039346656037u64
+    let seed0_hash: u64 = 0u64
+    let seed999_hash: u64 = 0u64
+    for seed in 0u64..1_000u64 {
+        let r1 = run_protocol(cfg, seed, bloodline.FaultFilter.All, false)?
+        let r2 = run_protocol(cfg, seed, bloodline.FaultFilter.All, false)?
+        assert r1.end == r2.end
+        assert r1.steps == r2.steps
+        assert r1.records == r2.records
+        assert r1.virtual_us == r2.virtual_us
+        assert r1.trace_hash == r2.trace_hash
+        assert r1.violation is .None
+        if seed == 0u64 { seed0_hash = r1.trace_hash }
+        if seed == 999u64 { seed999_hash = r1.trace_hash }
+        combined_hash = bloodline.draw(combined_hash, r1.trace_hash, seed)
+    }
+
+    // Re-running seed 0 and seed 999 after 1,000 runs still yields identical trace hashes (no leaked state).
+    let s0_a = run_protocol(cfg, 0u64, bloodline.FaultFilter.All, true)?
+    let s0_b = run_protocol(cfg, 0u64, bloodline.FaultFilter.All, true)?
+    let s999 = run_protocol(cfg, 999u64, bloodline.FaultFilter.All, false)?
+    assert s0_a.log == s0_b.log
+    assert s0_a.trace_hash == seed0_hash
+    assert s0_b.trace_hash == seed0_hash
+    assert s999.trace_hash == seed999_hash
+    assert bloodline.hex64(combined_hash) == "96b7959377fc197b"
+}
+
+test "metamorphic: removing a fault that never fired leaves the log unchanged" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Storm)
+    cfg.nodes = 3u8
+    cfg.max_events = 400u32
+
+    let base = run_protocol(cfg, 17u64, bloodline.FaultFilter.All, true)?
+    assert base.faults.len() > 0u64
+
+    // Build sorted unique list of all fired fault IDs.
+    let fired_only = Vec.new<u64>()
+    for ff in base.faults {
+        insert_sorted_unique(mut fired_only, ff.id)
+    }
+
+    // Add a synthetic fault ID that never fired in this run (huge epoch 999_999).
+    let never_fired_id = bloodline.id_partition(999_999u64)
+    let with_extra = fired_only.clone()
+    insert_sorted_unique(mut with_extra, never_fired_id)
+    assert with_extra.len() == fired_only.len() + 1u64
+
+    let r_with_extra = run_protocol(cfg, 17u64, bloodline.FaultFilter.Only { ids: with_extra }, true)?
+    let r_fired_only = run_protocol(cfg, 17u64, bloodline.FaultFilter.Only { ids: fired_only }, true)?
+
+    // Both Only runs have identical headers and byte-identical logs.
+    assert r_with_extra.trace_hash == r_fired_only.trace_hash
+    assert r_with_extra.log == r_fired_only.log
+
+    // And all decoded records match the original FaultFilter.All run identically.
+    match (try bloodline.decode_log(base.log), try bloodline.decode_log(r_fired_only.log)) {
+        (.Ok(d_base), .Ok(d_only)) => {
+            assert d_base.records == d_only.records
+        },
+        _ => assert false,
+    }
+}
+
+test "metamorphic INV-SUPPRESS: suppressing a fired fault preserves the log prefix before its first use" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Storm)
+    cfg.nodes = 3u8
+    cfg.max_events = 400u32
+
+    let base = run_protocol(cfg, 23u64, bloodline.FaultFilter.All, true)?
+    assert base.faults.len() >= 2u64
+
+    let d_base = match try bloodline.decode_log(base.log) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Find the first Fault record that occurs after index 5 so we verify a substantial non-trivial prefix.
+    let target_id: u64 = 0u64
+    let first_use_idx: u64 = 0u64
+    for i in 0u64..d_base.records.len() {
+        let r = d_base.records[i]
+        if r.kind == bloodline.RecordKind.Fault && i > 5u64 {
+            target_id = r.a
+            first_use_idx = i
+            break
+        }
+    }
+    assert first_use_idx > 5u64
+
+    // Build FaultFilter.Only containing all fired faults EXCEPT target_id.
+    let kept = Vec.new<u64>()
+    for ff in base.faults {
+        if ff.id != target_id {
+            insert_sorted_unique(mut kept, ff.id)
+        }
+    }
+
+    let suppressed = run_protocol(cfg, 23u64, bloodline.FaultFilter.Only { ids: kept }, true)?
+    // Suppressed fault must not appear in suppressed.faults.
+    for ff in suppressed.faults {
+        assert ff.id != target_id
+    }
+
+    match try bloodline.decode_log(suppressed.log) {
+        .Ok(d_sup) => {
+            assert d_sup.records.len() >= first_use_idx
+            for i in 0u64..first_use_idx {
+                assert d_sup.records[i] == d_base.records[i]
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "zero-rate calm config records zero Fault records" {
+    let cfg = bloodline.Config.profile(bloodline.ProtocolKind.Echo, bloodline.Profile.Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 500u32
+
+    let res = run_protocol(cfg, 123u64, bloodline.FaultFilter.All, true)?
+    assert res.faults.len() == 0u64
+    assert res.violation is .None
+
+    match try bloodline.decode_log(res.log) {
+        .Ok(dec) => {
+            let fault_recs: u64 = 0u64
+            for r in dec.records {
+                if r.kind == bloodline.RecordKind.Fault {
+                    fault_recs += 1u64
+                }
+            }
+            assert fault_recs == 0u64
+        },
+        .Err(_) => assert false,
+    }
+}
