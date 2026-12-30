@@ -1,2 +1,1 @@
-namespace Bloodline.Proofs.Raft
-end Bloodline.Proofs.Raft
+import Bloodline.Proofs.Raft.System
