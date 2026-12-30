@@ -6,5 +6,6 @@ namespace Bloodline.Audit
 theorem package_builds : True := trivial
 
 #print axioms Bloodline.Audit.package_builds
+#print axioms Bloodline.Random.below_lt
 
 end Bloodline.Audit
