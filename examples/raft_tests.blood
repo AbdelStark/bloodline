@@ -186,3 +186,230 @@ test "Raft layer boots cleanly, sets election timer, and recovers WAL entries af
     // At least one post-crash recovery emitted both surviving entries (indices 1 and 2).
     assert appended_count >= 2u64
 }
+
+test "Raft fault-free 3-node cluster elects exactly one leader in term 1" {
+    let cfg = bloodline.Config.profile(.Raft, .Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 300u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, true)
+    }
+    assert res.violation is .None
+
+    let dec = match try bloodline.decode_log(res.log) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let leaders_term1: u64 = 0u64
+    let noops_appended: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dec.records.len() {
+        let r = dec.records[i]
+        if r.kind == bloodline.RecordKind.Observe && r.tag == 1u8 && r.aux == 1u32 {
+            leaders_term1 += 1u64
+        }
+        if r.kind == bloodline.RecordKind.Observe && r.tag == 3u8 && r.a == 1u64 {
+            noops_appended += 1u64
+        }
+        i += 1u64
+    }
+    assert leaders_term1 == 1u64
+    assert noops_appended >= 1u64
+}
+
+test "Raft split vote resolves cleanly in a subsequent term under message drops" {
+    let cfg = bloodline.Config.profile(.Raft, .Calm)
+    cfg.nodes = 3u8
+    cfg.drop_ppm = 350_000u32
+    cfg.max_events = 800u32
+    cfg.client_interval_us = 0u32
+
+    let saw_higher_term_leader = false
+    for seed in 1u64..15u64 {
+        let res = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(cfg, seed, bloodline.FaultFilter.All, true)
+        }
+        assert res.violation is .None
+        let dec = match try bloodline.decode_log(res.log) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let i: u64 = 0u64
+        while i < dec.records.len() {
+            let r = dec.records[i]
+            if r.kind == bloodline.RecordKind.Observe && r.tag == 1u8 && r.aux >= 2u32 {
+                saw_higher_term_leader = true
+                break
+            }
+            i += 1u64
+        }
+        if saw_higher_term_leader {
+            break
+        }
+    }
+    assert saw_higher_term_leader
+}
+
+/// Test-only probe protocol verifying Rule 2 vote withholding on a freshly booted node (`t < T_MIN`).
+priv layer WithholdProbe(): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    let st: std.sync.Shared<std.sync.Mutex<Vec<Option<RaftNode>>>> = raft_slots_new()
+    defer raft_slots_free(move st)
+
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let rec = bloodline.Wal.open(0u8)?
+        let pers = replay_raft_wal(rec.records)
+        let rn = RaftNode.from_recovered(rec.wal, move pers)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        if idx == 1u64 {
+            // Node 1 sends RequestVote(term=1) to freshly booted node 0 at t=10ms (< T_MIN=150ms)
+            // and again at t=160ms (> T_MIN).
+            bloodline.Clock.set_timer(0u8, 10_000u64)
+            bloodline.Clock.set_timer(1u8, 160_000u64)
+        }
+    }
+
+    fn on_timer(node: bloodline.NodeId, timer_id: bloodline.TimerId) fails { bloodline.Crash } {
+        let me: u8 = node
+        if me == 1u8 {
+            let tid: u8 = timer_id
+            let term: u32 = if tid == 0u8 { 1u32 } else { 2u32 }
+            let payload = encode_raft_message(RaftMessage.RequestVote {
+                term,
+                last_index: 0u64,
+                last_term: 0u32,
+            })
+            bloodline.Net.send(bloodline.NodeId(0u8), payload)?
+        }
+    }
+
+    fn on_message(node: bloodline.NodeId, from: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        if me != 0u8 {
+            return
+        }
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_message(mut rn, me, 3u8, from, payload)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
+
+    fn on_request(_node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {}
+
+    fn on_crash(node: bloodline.NodeId) {
+        let idx = node.to_u64()
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        if move got is .Some(rn) {
+            RaftNode.dispose(move rn)
+        }
+    }
+}
+
+test "restarted node withholds RequestVote for T_MIN and grants after T_MIN" {
+    let cfg = bloodline.Config.profile(.Raft, .Calm)
+    cfg.nodes = 3u8
+    cfg.max_events = 50u32
+    cfg.client_interval_us = 0u32
+
+    let res = provide { bloodline.Sim, WithholdProbe(), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+        bloodline.run(cfg, 1u64, bloodline.FaultFilter.All, true)
+    }
+    assert res.violation is .None
+    let dec = match try bloodline.decode_log(res.log) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let early_replies: u64 = 0u64
+    let late_replies: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dec.records.len() {
+        let r = dec.records[i]
+        if r.kind == bloodline.RecordKind.Send && r.node == 0u8 && r.peer == 1u8 {
+            if r.time_us < RAFT_T_MIN_US {
+                early_replies += 1u64
+            } else {
+                late_replies += 1u64
+            }
+        }
+        i += 1u64
+    }
+    assert early_replies == 0u64
+    assert late_replies == 1u64
+}
+
+test "Raft elections under storm crashes preserve persist-before-send and zero violations" {
+    let cfg = bloodline.Config.profile(.Raft, .Storm)
+    cfg.nodes = 3u8
+    cfg.max_events = 600u32
+    cfg.client_interval_us = 0u32
+
+    let total_crashes: u64 = 0u64
+    let total_elections: u64 = 0u64
+    for seed in 1u64..11u64 {
+        let res = provide { bloodline.Sim, Raft(cfg.nodes, RaftBug.None), bloodline.Builtin(bloodline.MonitorSet.raft()) } {
+            bloodline.run(cfg, seed, bloodline.FaultFilter.All, true)
+        }
+        assert res.violation is .None
+        let dec = match try bloodline.decode_log(res.log) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        // Verify persist-before-send invariant: every Send from a node occurs after at least one Fsync on file 0.
+        let fsynced: [bool; 3] = [false; 3]
+        let i: u64 = 0u64
+        while i < dec.records.len() {
+            let r = dec.records[i]
+            if r.kind == bloodline.RecordKind.Crash {
+                total_crashes += 1u64
+                if r.node < 3u8 {
+                    fsynced[r.node.to_u64()] = false
+                }
+            } else if r.kind == bloodline.RecordKind.Fsync && r.tag == 0u8 && r.node < 3u8 {
+                fsynced[r.node.to_u64()] = true
+            } else if r.kind == bloodline.RecordKind.Send && r.node < 3u8 {
+                assert fsynced[r.node.to_u64()]
+            } else if r.kind == bloodline.RecordKind.Observe && r.tag == 1u8 {
+                total_elections += 1u64
+            }
+            i += 1u64
+        }
+    }
+    assert total_crashes > 0u64
+    assert total_elections > 0u64
+}

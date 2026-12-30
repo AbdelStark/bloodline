@@ -430,7 +430,368 @@ priv fn raft_slots_free(move st: std.sync.Shared<std.sync.Mutex<Vec<Option<RaftN
     }
 }
 
-/// Raft reference protocol layer (RFC-0009; `boot` & `on_crash` in #49, elections/replication/leases in #50-#52).
+priv fn discard_frames(move frames: Vec<bloodline.Frame>) {
+    std.Vec.drain_with<bloodline.Frame>(move frames) { move f =>
+        bloodline.Frame.discard(move f)
+    }
+}
+
+/// Commit `batch` (when `has_wal` is true) BEFORE sending all linear `Frame` tokens in FIFO order.
+/// On any `Crash`, discards every remaining `Frame` token and re-raises `Crash` (TOK-1).
+priv fn commit_and_send(
+    mut wal: bloodline.Wal,
+    move batch: bloodline.WalBatch,
+    has_wal: bool,
+    move frames: Vec<bloodline.Frame>,
+) needs { bloodline.Disk, bloodline.Net } fails { bloodline.Crash } {
+    if has_wal {
+        try {
+            bloodline.WalBatch.commit(move batch, mut wal)?
+        } catch {
+            bloodline.Crash { node, incarnation } => {
+                discard_frames(move frames)
+                fail bloodline.Crash { node, incarnation }
+            }
+        }
+    } else {
+        bloodline.WalBatch.discard(move batch)
+    }
+
+    let rev = Vec.new<bloodline.Frame>()
+    while frames.len() > 0u64 {
+        match try frames.pop() {
+            .Ok(f) => rev.push(move f),
+            .Err(_) => break,
+        }
+    }
+    discard_frames(move frames)
+
+    while rev.len() > 0u64 {
+        match try rev.pop() {
+            .Ok(f) => {
+                try {
+                    bloodline.Frame.send(move f)?
+                } catch {
+                    bloodline.Crash { node, incarnation } => {
+                        discard_frames(move rev)
+                        fail bloodline.Crash { node, incarnation }
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    discard_frames(move rev)
+}
+
+priv fn majority_count(nodes: u8) -> u64 {
+    (nodes.to_u64() / 2u64) + 1u64
+}
+
+priv fn popcount8(mask: u8) -> u64 {
+    let c: u64 = 0u64
+    for b in 0u8..8u8 {
+        if ((mask >> b) & 1u8) != 0u8 {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn set_bit8(mask: u8, bit: u8) -> u8 {
+    mask | (1u8 << bit)
+}
+
+priv fn last_log_index(log: [RaftEntry]) -> u64 {
+    log.len()
+}
+
+priv fn term_at(log: [RaftEntry], index: u64) -> u32 {
+    if index == 0u64 || index > log.len() {
+        0u32
+    } else {
+        log[index - 1u64].term
+    }
+}
+
+priv fn last_log_term(log: [RaftEntry]) -> u32 {
+    term_at(log, last_log_index(log))
+}
+
+priv fn is_up_to_date(cand_last_term: u32, cand_last_idx: u64, my_last_term: u32, my_last_idx: u64) -> bool {
+    cand_last_term > my_last_term || (cand_last_term == my_last_term && cand_last_idx >= my_last_idx)
+}
+
+priv fn election_delay() -> u64 needs { bloodline.Rng } {
+    RAFT_T_MIN_US + bloodline.Rng.below(RAFT_T_MIN_US)
+}
+
+priv fn release_lease(mut rn: RaftNode) {
+    let old = std.mem.replace(mut rn.lease, Option.None<bloodline.Lease>)
+    if move old is .Some(l) {
+        let _ = bloodline.Lease.release(move l)
+    }
+}
+
+priv fn has_valid_lease(rn: RaftNode, now: u64) -> bool {
+    match rn.lease {
+        .Some(l) => bloodline.Lease.valid_at(l, now),
+        .None => false,
+    }
+}
+
+/// Build an `AppendEntries` message for peer `p` from `rn` (RFC-0009).
+priv fn build_append_entries(rn: RaftNode, now: u64, peer_idx: u64) -> RaftMessage {
+    let ni = rn.next_idx[peer_idx]
+    let prev_index = if ni > 0u64 { ni - 1u64 } else { 0u64 }
+    let prev_term = term_at(rn.log, prev_index)
+    let start_pos = if ni > 0u64 { ni - 1u64 } else { 0u64 }
+    let entries = Vec.new<RaftEntry>()
+    let i = start_pos
+    while i < rn.log.len() && entries.len() < RAFT_MAX_ENTRIES {
+        entries.push(rn.log[i])
+        i += 1u64
+    }
+    RaftMessage.AppendEntries {
+        term: rn.term,
+        prev_index,
+        prev_term,
+        commit: rn.commit,
+        sent_at: now,
+        entries,
+    }
+}
+
+/// Step down to follower on discovering `new_term > rn.term` (Rule 4 & Rule 13).
+/// Returns `(was_leader)` so caller can cancel heartbeat and arm election timer.
+priv fn step_down(mut rn: RaftNode, new_term: u32) -> bool needs { bloodline.Probe } {
+    let was_leader = rn.role == RaftRole.Leader
+    let old_term = rn.term
+    rn.term = new_term
+    rn.voted_for = Option.None<u8>
+    rn.role = RaftRole.Follower
+    rn.votes = 0u8
+    release_lease(mut rn)
+    rn.proposed = Vec.new<(u64, u32)>()
+    if was_leader {
+        bloodline.Probe.emit(bloodline.Observation.SteppedDown { term: old_term })
+    }
+    was_leader
+}
+
+priv fn handle_raft_timer(
+    mut rn: RaftNode,
+    me: u8,
+    node_count: u8,
+    timer_id: bloodline.TimerId,
+) needs { bloodline.Net, bloodline.Disk, bloodline.Clock, bloodline.Rng } fails { bloodline.Crash } {
+    let tid: u8 = timer_id
+    if tid == RAFT_TIMER_ELECTION {
+        if rn.role == RaftRole.Leader || rn.term == 0xFFFF_FFFFu32 {
+            return
+        }
+        let new_term = rn.term + 1u32
+        rn.term = new_term
+        rn.voted_for = Option.Some(me)
+        rn.role = RaftRole.Candidate
+        rn.votes = set_bit8(0u8, me)
+        release_lease(mut rn)
+        rn.proposed = Vec.new<(u64, u32)>()
+
+        let batch = bloodline.WalBatch.begin()
+        bloodline.WalBatch.add(mut batch, encode_raft_wal_record(RaftWalRecord.HardState {
+            term: new_term,
+            voted_for: Option.Some(me),
+        }))
+
+        let req = RaftMessage.RequestVote {
+            term: new_term,
+            last_index: last_log_index(rn.log),
+            last_term: last_log_term(rn.log),
+        }
+        let payload = encode_raft_message(req)
+        let frames = Vec.new<bloodline.Frame>()
+        for p in 0u8..node_count {
+            if p != me {
+                frames.push(bloodline.Frame.new(bloodline.NodeId(p), payload.clone()))
+            }
+        }
+        commit_and_send(mut rn.wal, move batch, true, move frames)?
+        bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
+        return
+    }
+    if tid == RAFT_TIMER_HEARTBEAT {
+        if rn.role != RaftRole.Leader {
+            return
+        }
+        let now = bloodline.Clock.mono_us()
+        let batch = bloodline.WalBatch.begin()
+        let frames = Vec.new<bloodline.Frame>()
+        for p in 0u8..node_count {
+            if p != me {
+                let msg = build_append_entries(rn, now, p.to_u64())
+                frames.push(bloodline.Frame.new(bloodline.NodeId(p), encode_raft_message(msg)))
+            }
+        }
+        commit_and_send(mut rn.wal, move batch, false, move frames)?
+        bloodline.Clock.set_timer(RAFT_TIMER_HEARTBEAT, RAFT_HEARTBEAT_US)
+    }
+}
+
+priv fn handle_raft_message(
+    mut rn: RaftNode,
+    me: u8,
+    node_count: u8,
+    from: bloodline.NodeId,
+    payload: [u8],
+) needs { bloodline.Net, bloodline.Disk, bloodline.Clock, bloodline.Rng, bloodline.Probe } fails { bloodline.Crash } {
+    let .Some(msg) = decode_raft_message(payload) else { return }
+    let from_u8: u8 = from
+    let now = bloodline.Clock.mono_us()
+
+    match msg {
+        .RequestVote { term, last_index: cand_last_idx, last_term: cand_last_term } => {
+            // Rule 2: vote withholding for lease safety.
+            let within_contact = match rn.last_leader_contact {
+                .Some(t) => now >= t && (now - t) < RAFT_T_MIN_US,
+                .None => false,
+            }
+            if within_contact || (rn.role == RaftRole.Leader && has_valid_lease(rn, now)) {
+                return
+            }
+            if term < rn.term {
+                let batch = bloodline.WalBatch.begin()
+                let frames = Vec.new<bloodline.Frame>()
+                frames.push(bloodline.Frame.new(from, encode_raft_message(RaftMessage.VoteReply {
+                    term: rn.term,
+                    granted: false,
+                })))
+                commit_and_send(mut rn.wal, move batch, false, move frames)?
+                return
+            }
+
+            let orig_term = rn.term
+            let orig_vf = rn.voted_for
+            let stepped_from_leader = if term > rn.term {
+                step_down(mut rn, term)
+            } else {
+                false
+            }
+
+            let can_vote = (rn.voted_for is .None || rn.voted_for == Option.Some(from_u8))
+                && is_up_to_date(cand_last_term, cand_last_idx, last_log_term(rn.log), last_log_index(rn.log))
+
+            let batch = bloodline.WalBatch.begin()
+            let frames = Vec.new<bloodline.Frame>()
+            let has_wal = false
+
+            if can_vote {
+                rn.voted_for = Option.Some(from_u8)
+                let changed = rn.term != orig_term || rn.voted_for != orig_vf
+                if changed {
+                    bloodline.WalBatch.add(mut batch, encode_raft_wal_record(RaftWalRecord.HardState {
+                        term: rn.term,
+                        voted_for: Option.Some(from_u8),
+                    }))
+                    has_wal = true
+                }
+                frames.push(bloodline.Frame.new(from, encode_raft_message(RaftMessage.VoteReply {
+                    term: rn.term,
+                    granted: true,
+                })))
+                commit_and_send(mut rn.wal, move batch, has_wal, move frames)?
+                if stepped_from_leader {
+                    bloodline.Clock.cancel_timer(RAFT_TIMER_HEARTBEAT)
+                }
+                bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
+            } else {
+                if term > orig_term {
+                    bloodline.WalBatch.add(mut batch, encode_raft_wal_record(RaftWalRecord.HardState {
+                        term: rn.term,
+                        voted_for: Option.None<u8>,
+                    }))
+                    has_wal = true
+                }
+                frames.push(bloodline.Frame.new(from, encode_raft_message(RaftMessage.VoteReply {
+                    term: rn.term,
+                    granted: false,
+                })))
+                commit_and_send(mut rn.wal, move batch, has_wal, move frames)?
+                if stepped_from_leader {
+                    bloodline.Clock.cancel_timer(RAFT_TIMER_HEARTBEAT)
+                    bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
+                }
+            }
+        },
+        .VoteReply { term, granted } => {
+            if term > rn.term {
+                let stepped_from_leader = step_down(mut rn, term)
+                let batch = bloodline.WalBatch.begin()
+                bloodline.WalBatch.add(mut batch, encode_raft_wal_record(RaftWalRecord.HardState {
+                    term: rn.term,
+                    voted_for: Option.None<u8>,
+                }))
+                let frames = Vec.new<bloodline.Frame>()
+                commit_and_send(mut rn.wal, move batch, true, move frames)?
+                if stepped_from_leader {
+                    bloodline.Clock.cancel_timer(RAFT_TIMER_HEARTBEAT)
+                    bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
+                }
+                return
+            }
+            if rn.role != RaftRole.Candidate || term != rn.term || !granted {
+                return
+            }
+            rn.votes = set_bit8(rn.votes, from_u8)
+            if popcount8(rn.votes) >= majority_count(node_count) {
+                // Rule 5: Become leader, append no-op, emit LeaderElected + EntryAppended, persist, replicate.
+                let pre_noop_last = last_log_index(rn.log)
+                let noop = RaftEntry { term: rn.term, id: RAFT_NOOP_ID, arg: 0u64 }
+                let noop_idx = pre_noop_last + 1u64
+                rn.role = RaftRole.Leader
+                rn.log.push(noop)
+                for p in 0u64..8u64 {
+                    rn.next_idx[p] = pre_noop_last + 1u64
+                    rn.matched[p] = 0u64
+                    rn.ack_sent_at[p] = Option.None<u64>
+                }
+                release_lease(mut rn)
+                rn.proposed = Vec.new<(u64, u32)>()
+
+                bloodline.Probe.emit(bloodline.Observation.LeaderElected { term: rn.term })
+                bloodline.Probe.emit(bloodline.Observation.EntryAppended {
+                    term: noop.term,
+                    index: noop_idx,
+                    digest: raft_entry_digest(noop),
+                })
+
+                let batch = bloodline.WalBatch.begin()
+                bloodline.WalBatch.add(mut batch, encode_raft_wal_record(RaftWalRecord.Append {
+                    index: noop_idx,
+                    entry: noop,
+                }))
+                let frames = Vec.new<bloodline.Frame>()
+                for p in 0u8..node_count {
+                    if p != me {
+                        let ae = build_append_entries(rn, now, p.to_u64())
+                        frames.push(bloodline.Frame.new(bloodline.NodeId(p), encode_raft_message(ae)))
+                    }
+                }
+                commit_and_send(mut rn.wal, move batch, true, move frames)?
+                bloodline.Clock.cancel_timer(RAFT_TIMER_ELECTION)
+                bloodline.Clock.set_timer(RAFT_TIMER_HEARTBEAT, RAFT_HEARTBEAT_US)
+            }
+        },
+        .AppendEntries { term: _, prev_index: _, prev_term: _, commit: _, sent_at: _, entries: _ } => {
+            // Replication & commit land in #51.
+        },
+        .AppendReply { term: _, ok: _, match_index: _, sent_at: _ } => {
+            // Replication & lease renewal land in #51/#52.
+        },
+    }
+}
+
+/// Raft reference protocol layer (RFC-0009; boot/recovery in #49, elections in #50, replication/leases in #51-#52).
 pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
     bloodline.Net,
     bloodline.Disk,
@@ -442,7 +803,6 @@ pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
     defer raft_slots_free(move st)
 
     fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
-        let _ = node_count
         let _ = bug
         let idx = node.to_u64()
         let recovered = bloodline.Wal.open(0u8)?
@@ -459,8 +819,7 @@ pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
             i += 1u64
         }
 
-        let delay = RAFT_T_MIN_US + bloodline.Rng.below(RAFT_T_MIN_US)
-        bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, delay)
+        bloodline.Clock.set_timer(RAFT_TIMER_ELECTION, election_delay())
 
         let rn = RaftNode.from_recovered(recovered.wal, move pers)
         std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
@@ -471,9 +830,39 @@ pub layer Raft(node_count: u8, bug: RaftBug): bloodline.Protocol needs {
         }
     }
 
-    fn on_message(_node: bloodline.NodeId, _from: bloodline.NodeId, _payload: [u8]) fails { bloodline.Crash } {}
+    fn on_message(node: bloodline.NodeId, from: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_message(mut rn, me, node_count, from, payload)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
 
-    fn on_timer(_node: bloodline.NodeId, _timer_id: bloodline.TimerId) fails { bloodline.Crash } {}
+    fn on_timer(node: bloodline.NodeId, timer_id: bloodline.TimerId) fails { bloodline.Crash } {
+        let idx = node.to_u64()
+        let me: u8 = node
+        let got = std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, Option<RaftNode>>(st) { mut slots =>
+            std.mem.replace(mut slots[idx], Option.None<RaftNode>)
+        }
+        let .Some(rn) = move got else { return }
+        let res = try handle_raft_timer(mut rn, me, node_count, timer_id)
+        std.sync.Shared.with_mutex<Vec<Option<RaftNode>>, ()>(st) { mut slots =>
+            let old = std.mem.replace(mut slots[idx], Option.Some(move rn))
+            if move old is .Some(prev) {
+                RaftNode.dispose(move prev)
+            }
+        }
+        res?
+    }
 
     fn on_request(_node: bloodline.NodeId, _id: u32, _arg: u64) fails { bloodline.Crash } {}
 
