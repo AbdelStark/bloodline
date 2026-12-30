@@ -2,7 +2,7 @@
 
 Generated from the spec corpus committed in [#1](https://github.com/AbdelStark/bloodline/pull/1). Every implementable unit of work in the spec is filed below. Each issue is independently shippable once its dependencies are closed; cross-issue dependencies are noted inline.
 
-81 implementation issues and 11 tracking issues. The status column shows the state at generation; GitHub holds the current one.
+85 implementation issues and 11 tracking issues. The status column shows the state at generation; GitHub holds the current one.
 
 **Priority.** p0: blocks a core claim (goals G1 to G8 in [00-overview](../spec/00-overview.md#goals-for-v01)) or a later milestone. p1: needed for v0.1.0, with little depending on it. p2: can slip.
 
@@ -73,6 +73,8 @@ Effects, simulator, linear tokens, wasm module and conformance. Exit: native and
 | [#44](https://github.com/AbdelStark/bloodline/issues/44) | conformance: add the wasm engine and the macOS golden check | conformance | p0 | s | 0012 | #42, #43 | open |
 | [#45](https://github.com/AbdelStark/bloodline/issues/45) | conformance: add random differential testing | conformance | p1 | m | 0012 | #44 | open |
 | [#46](https://github.com/AbdelStark/bloodline/issues/46) | cli: implement run with deterministic parallel seeds | cli | p0 | m | 0013 | #36, #38, #40 | open |
+| [#94](https://github.com/AbdelStark/bloodline/issues/94) | sim: verify log completeness, determinism and redaction rules | sim | p0 | s | 0006, 0003 | #32, #34, #35, #36 | open |
+| [#95](https://github.com/AbdelStark/bloodline/issues/95) | ci: add job summaries and failure artifacts to pull request jobs | ci | p1 | s | 0016, 0012 | #44 | open |
 
 ## Milestone: v0.1 M3: Detection
 
@@ -95,6 +97,8 @@ Raft, monitors and shrinker. Exit: planted bugs are caught and shrunk; 100,000 s
 | [#59](https://github.com/AbdelStark/bloodline/issues/59) | ci: add safety and nightly campaigns with vacuity checks | ci | p0 | m | 0016, 0009, 0012 | #45, #52, #54, #55, #57 | open |
 | [#60](https://github.com/AbdelStark/bloodline/issues/60) | live: add loopback adapters and the smoke test | live | p1 | m | 0001 | #51 | open |
 | [#61](https://github.com/AbdelStark/bloodline/issues/61) | spec: decide whether to prove the write-ahead log in Lean | spec | p2 | s | 0005, 0011 | #20, #33 | open |
+| [#96](https://github.com/AbdelStark/bloodline/issues/96) | cli: verify the error taxonomy end to end | cli | p0 | m | 0013, 0008 | #46, #57 | open |
+| [#97](https://github.com/AbdelStark/bloodline/issues/97) | spec: prove Raft leader completeness | spec | p2 | l | 0011 | #20 | open |
 
 ## Milestone: v0.1 M4: Vein recovery
 
@@ -129,7 +133,7 @@ Benchmarks, guides, visualizer, site deployment and v0.1.0.
 | [#79](https://github.com/AbdelStark/bloodline/issues/79) | site: keep a module per released config version | site | p2 | s | 0006, 0014 | #24, #71 | open |
 | [#80](https://github.com/AbdelStark/bloodline/issues/80) | docs: write the getting-started and protocol-author guides | docs | p1 | m | 0014, 0001 | #57, #60, #69 | open |
 | [#81](https://github.com/AbdelStark/bloodline/issues/81) | docs: write the fault, shrinking, Lean and integration guides | docs | p1 | m | 0014, 0011 | #20, #58, #64, #69 | open |
-| [#82](https://github.com/AbdelStark/bloodline/issues/82) | docs: release v0.1.0 | docs | p1 | s | 0016 | #6, #7, #21, #24, #53, #61, #67, #68, #77, #78, #79, #80, #81 | open |
+| [#82](https://github.com/AbdelStark/bloodline/issues/82) | docs: release v0.1.0 | docs | p1 | s | 0016 | #6, #7, #21, #24, #37, #39, #53, #61, #67, #68, #77, #78, #79, #80, #81, #94, #95, #96 | open |
 
 ## Tracking Issues
 
@@ -175,3 +179,24 @@ Benchmarks, guides, visualizer, site deployment and v0.1.0.
 | OQ-1 write-ahead log proofs | [#61](https://github.com/AbdelStark/bloodline/issues/61) |
 | OQ-2 shrink thresholds | [#58](https://github.com/AbdelStark/bloodline/issues/58) |
 | OQ-3 `sanguine` storage interface | [#65](https://github.com/AbdelStark/bloodline/issues/65) |
+
+## Spec items without an issue
+
+Everything else in the spec is covered by an issue above. These items have none, for the reason given.
+
+| Item | Reason |
+|---|---|
+| Non-goals in [00-overview](../spec/00-overview.md#non-goals-for-v01) and in each RFC | Excluded from v0.1 by decision |
+| Lean proofs of WAL-1 to WAL-3 | Undecided (OQ-1). [#61](https://github.com/AbdelStark/bloodline/issues/61) makes the decision and files the work if it is accepted. The properties are tested in [#33](https://github.com/AbdelStark/bloodline/issues/33). |
+| ERR-1, ERR-5, TEST-1, TEST-4, TEST-5 | Rules for reviewers, not units of work. They apply to every pull request, and `CONTRIBUTING.md` ([#4](https://github.com/AbdelStark/bloodline/issues/4)) lists them. |
+| DET-3, no `usize`-dependent values | No source gate can detect it. The native and wasm32 comparison in [#44](https://github.com/AbdelStark/bloodline/issues/44) exposes a violation, because the two targets differ in word size. |
+| DET-5, one thread per run | A constraint on [#31](https://github.com/AbdelStark/bloodline/issues/31), not separate work |
+| RED-3, no key material in the Vein harness | A constraint on [#62](https://github.com/AbdelStark/bloodline/issues/62), whose scope excludes signing |
+| T3, a malicious upstream release that we adopt | Accepted residual risk. Pins and checksums are in [#3](https://github.com/AbdelStark/bloodline/issues/3) and [#24](https://github.com/AbdelStark/bloodline/issues/24). |
+
+## Do these issues add up to v0.1.0?
+
+Yes, for the PRD as amended by the differences listed in [SPEC.md](../../SPEC.md#differences-from-the-prd). [#82](https://github.com/AbdelStark/bloodline/issues/82) closes the set and checks each row of the requirement traceability table. It does not wait for:
+
+- [#65](https://github.com/AbdelStark/bloodline/issues/65): without it, v0.1.0 shows index recovery on the reference implementation only, and the release notes must say so.
+- [#97](https://github.com/AbdelStark/bloodline/issues/97): stretch work that the PRD does not require.
