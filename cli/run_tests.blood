@@ -1,0 +1,249 @@
+namespace bloodline_cli
+
+priv fn run_test_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nlen <= hlen {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn synthetic_seed_outcome(seed: u64) -> SeedOutcome {
+    // Seeds 17, 42, and 95 fail with distinct violations.
+    let fails = seed == 17u64 || seed == 42u64 || seed == 95u64
+    let fc = FaultCounts {
+        drop_n: seed % 3u64,
+        dup_n: 1u64,
+        reorder_n: 0u64,
+        partition_n: 0u64,
+        crash_n: if seed % 5u64 == 0u64 { 1u64 } else { 0u64 },
+        clock_jump_n: 0u64,
+        disk_lose_n: 0u64,
+        disk_tear_n: 0u64,
+        rollback_n: 0u64,
+        drift_n: 0u64,
+    }
+    SeedOutcome {
+        seed,
+        steps: 100u64 + seed,
+        records: 300u64 + seed,
+        trace_hash: 0xABCD0000u64 + seed,
+        has_violation: fails,
+        viol_kind: if seed == 17u64 {
+            bloodline.ViolationKind.TwoLeaders
+        } else if seed == 42u64 {
+            bloodline.ViolationKind.LogMismatch
+        } else {
+            bloodline.ViolationKind.StaleRead
+        },
+        viol_node: (seed % 3u64).to_u8(),
+        viol_aux: seed.to_u32(),
+        viol_a: 0u64,
+        viol_b: 0u64,
+        viol_event_index: 50u64 + seed,
+        viol_time_us: 1_200_000u64 + seed * 1_000u64,
+        faults: fc,
+    }
+}
+
+test "parse_run_args parses defaults, flags, and rejects invalid inputs" {
+    let empty: [str; 0] = []
+    let def = match try parse_run_args(empty) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            RunOptions {
+                cfg: bloodline.Config.profile(.Raft, .Default),
+                seed_start: 0u64,
+                seed_count: 0u64,
+                workers: Option.None<u64>,
+                keep_going: false,
+                json: false,
+            }
+        },
+    }
+    assert def.seed_start == 0u64
+    assert def.seed_count == 1_000u64
+    assert def.workers == Option.None<u64>
+    assert !def.keep_going
+    assert !def.json
+
+    let custom: [str; 8] = [
+        "--protocol", "echo",
+        "--seeds", "10:50",
+        "--workers=4",
+        "--keep-going",
+        "--json",
+        "--profile=calm",
+    ]
+    let o = match try parse_run_args(custom) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            def
+        },
+    }
+    assert o.cfg.protocol == 3u8
+    assert o.seed_start == 10u64
+    assert o.seed_count == 50u64
+    assert o.workers == Option.Some(4u64)
+    assert o.keep_going
+    assert o.json
+
+    let errs: u64 = 0u64
+    let bad_workers: [str; 2] = ["--workers", "0"]
+    match try parse_run_args(bad_workers) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errs += 1u64
+        },
+    }
+    let bad_seeds: [str; 2] = ["--seeds", "0:0"]
+    match try parse_run_args(bad_seeds) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errs += 1u64
+        },
+    }
+    let bad_flag: [str; 1] = ["--bogus"]
+    match try parse_run_args(bad_flag) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert CliError.exit_code(err) == EXIT_INVALID
+            errs += 1u64
+        },
+    }
+    assert errs == 3u64
+}
+
+priv fn run_synthetic_campaign(
+    seed_start: u64,
+    seed_count: u64,
+    workers: u64,
+    keep_going: bool,
+) -> CampaignSummary needs { std.tasks.Tasks } {
+    let acc = campaign_acc_new()
+    let done_offset: u64 = 0u64
+    let stopped = false
+    while done_offset < seed_count && !stopped {
+        let rem = seed_count - done_offset
+        let batch_len = if rem < RUN_BATCH_SIZE { rem } else { RUN_BATCH_SIZE }
+        let batch_start = seed_start + done_offset
+        if workers <= 1u64 {
+            let k: u64 = 0u64
+            while k < batch_len {
+                let single: [SeedOutcome; 1] = [synthetic_seed_outcome(batch_start + k)]
+                if campaign_acc_apply_batch(mut acc, single, keep_going) {
+                    stopped = true
+                    break
+                }
+                k += 1u64
+            }
+        } else {
+            let batch_results = std.tasks.for_n_bounded<SeedOutcome>(batch_len, workers, { offset =>
+                synthetic_seed_outcome(batch_start + offset)
+            })
+            if campaign_acc_apply_batch(mut acc, batch_results, keep_going) {
+                stopped = true
+            }
+        }
+        done_offset += batch_len
+    }
+    CampaignSummary {
+        seed_start,
+        seed_count,
+        completed: acc.completed,
+        total_events: acc.total_events,
+        faults: acc.total_faults,
+        failures: acc.failures,
+    }
+}
+
+test "workers 1, 2, and 8 give identical JSON for stop-on-first and --keep-going" {
+    let cfg = bloodline.Config.profile(.Echo, .Default)
+
+    provide { std.tasks.PoolTasks } {
+        // Stop-on-first: all worker counts report ONLY lowest failing seed 17 with identical completed & events.
+        let s1 = run_synthetic_campaign(0u64, 120u64, 1u64, false)
+        let s2 = run_synthetic_campaign(0u64, 120u64, 2u64, false)
+        let s8 = run_synthetic_campaign(0u64, 120u64, 8u64, false)
+
+        assert s1.completed == 18u64
+        assert s1.failures.len() == 1u64
+        assert s1.failures[0].seed == 17u64
+
+        let j1 = format_run_json(cfg, s1, 0u64)
+        let j2 = format_run_json(cfg, s2, 0u64)
+        let j8 = format_run_json(cfg, s8, 0u64)
+        assert j1 == j2
+        assert j1 == j8
+
+        // --keep-going: all worker counts report [17, 42, 95] in ascending order with identical JSON.
+        let k1 = run_synthetic_campaign(0u64, 120u64, 1u64, true)
+        let k2 = run_synthetic_campaign(0u64, 120u64, 2u64, true)
+        let k8 = run_synthetic_campaign(0u64, 120u64, 8u64, true)
+
+        assert k1.completed == 120u64
+        assert k1.failures.len() == 3u64
+        assert k1.failures[0].seed == 17u64
+        assert k1.failures[1].seed == 42u64
+        assert k1.failures[2].seed == 95u64
+
+        let kj1 = format_run_json(cfg, k1, 0u64)
+        let kj2 = format_run_json(cfg, k2, 0u64)
+        let kj8 = format_run_json(cfg, k8, 0u64)
+        assert kj1 == kj2
+        assert kj1 == kj8
+        assert run_test_contains(kj1, "\"schema\":\"bloodline.run/1\"")
+        assert run_test_contains(kj1, "\"name\":\"TwoLeaders\"")
+        assert run_test_contains(kj1, "\"name\":\"LogMismatch\"")
+        assert run_test_contains(kj1, "\"name\":\"StaleRead\"")
+
+        // Text output includes replay, shrink, view commands and fault counts.
+        let txt = format_run_text(cfg, k1, 5u64)
+        assert run_test_contains(txt, "replay: bloodline replay --chaos ")
+        assert run_test_contains(txt, "shrink: bloodline shrink --chaos ")
+        assert run_test_contains(txt, "view:   https://abdelstark.github.io/bloodline/play/?seed=17&chaos=")
+        assert run_test_contains(txt, "faults: drop=")
+    }
+}
+
+test "real Echo parallel run gives identical results across workers 1, 2, and 4" {
+    let cfg = bloodline.Config.profile(.Echo, .Default)
+    cfg.max_events = 300u32
+    let cfg_bytes = bloodline.Config.encode(cfg)
+
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let r1 = run_campaign(cfg_bytes, 0u64, 16u64, 1u64, false, false, false)
+        let r2 = run_campaign(cfg_bytes, 0u64, 16u64, 2u64, false, false, false)
+        let r4 = run_campaign(cfg_bytes, 0u64, 16u64, 4u64, false, false, false)
+
+        assert r1.completed == 16u64
+        assert r1.failures.len() == 0u64
+        assert r1.total_events > 0u64
+        assert format_run_json(cfg, r1, 0u64) == format_run_json(cfg, r2, 0u64)
+        assert format_run_json(cfg, r1, 0u64) == format_run_json(cfg, r4, 0u64)
+    }
+}

@@ -1,0 +1,622 @@
+namespace bloodline_cli
+
+priv const RUN_BATCH_SIZE: u64 = 64u64
+priv const PROGRESS_INTERVAL_NS: u64 = 100_000_000u64 // 10 updates/s max (05-observability.md)
+
+/// Parsed options for `bloodline run` (RFC-0013).
+@derive(Eq, Show)
+pub struct RunOptions {
+    cfg: bloodline.Config,
+    seed_start: u64,
+    seed_count: u64,
+    workers: Option<u64>,
+    keep_going: bool,
+    json: bool,
+}
+
+/// Aggregated fault counts by RFC-0002 fault class.
+@derive(Eq, Show)
+pub struct FaultCounts {
+    drop_n: u64,
+    dup_n: u64,
+    reorder_n: u64,
+    partition_n: u64,
+    crash_n: u64,
+    clock_jump_n: u64,
+    disk_lose_n: u64,
+    disk_tear_n: u64,
+    rollback_n: u64,
+    drift_n: u64,
+}
+
+pub fn FaultCounts.zero() -> FaultCounts {
+    FaultCounts {
+        drop_n: 0u64,
+        dup_n: 0u64,
+        reorder_n: 0u64,
+        partition_n: 0u64,
+        crash_n: 0u64,
+        clock_jump_n: 0u64,
+        disk_lose_n: 0u64,
+        disk_tear_n: 0u64,
+        rollback_n: 0u64,
+        drift_n: 0u64,
+    }
+}
+
+pub fn FaultCounts.add(a: FaultCounts, b: FaultCounts) -> FaultCounts {
+    FaultCounts {
+        drop_n: a.drop_n + b.drop_n,
+        dup_n: a.dup_n + b.dup_n,
+        reorder_n: a.reorder_n + b.reorder_n,
+        partition_n: a.partition_n + b.partition_n,
+        crash_n: a.crash_n + b.crash_n,
+        clock_jump_n: a.clock_jump_n + b.clock_jump_n,
+        disk_lose_n: a.disk_lose_n + b.disk_lose_n,
+        disk_tear_n: a.disk_tear_n + b.disk_tear_n,
+        rollback_n: a.rollback_n + b.rollback_n,
+        drift_n: a.drift_n + b.drift_n,
+    }
+}
+
+priv fn count_fired_faults(fired: [bloodline.FiredFault]) -> FaultCounts {
+    let c = FaultCounts.zero()
+    let i: u64 = 0u64
+    while i < fired.len() {
+        let kind = (fired[i].id >> 56u64).to_u8()
+        if kind == 1u8 {
+            c.drop_n += 1u64
+        } else if kind == 2u8 {
+            c.dup_n += 1u64
+        } else if kind == 3u8 {
+            c.reorder_n += 1u64
+        } else if kind == 4u8 {
+            c.partition_n += 1u64
+        } else if kind == 5u8 {
+            c.crash_n += 1u64
+        } else if kind == 6u8 {
+            c.clock_jump_n += 1u64
+        } else if kind == 7u8 {
+            c.disk_lose_n += 1u64
+        } else if kind == 8u8 {
+            c.disk_tear_n += 1u64
+        } else if kind == 9u8 {
+            c.rollback_n += 1u64
+        } else if kind == 10u8 {
+            c.drift_n += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+/// Portable per-seed execution outcome returned from worker tasks.
+@derive(Eq, Show)
+pub struct SeedOutcome {
+    seed: u64,
+    steps: u64,
+    records: u64,
+    trace_hash: u64,
+    has_violation: bool,
+    viol_kind: bloodline.ViolationKind,
+    viol_node: u8,
+    viol_aux: u32,
+    viol_a: u64,
+    viol_b: u64,
+    viol_event_index: u64,
+    viol_time_us: u64,
+    faults: FaultCounts,
+}
+
+/// Aggregated result of a `bloodline run` campaign.
+@derive(Eq, Show)
+pub struct CampaignSummary {
+    seed_start: u64,
+    seed_count: u64,
+    completed: u64,
+    total_events: u64,
+    faults: FaultCounts,
+    failures: Vec<FailureReport>,
+}
+
+priv fn run_slice_str(s: str, start: u64, end: u64) -> str {
+    let out = Vec.new<u8>()
+    let i = start
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+priv fn run_find_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == target {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None<u64>
+}
+
+priv fn run_split_eq(tok: str) -> (str, Option<str>) {
+    match run_find_byte(tok, 61u8) {
+        .Some(pos) => (
+            run_slice_str(tok, 0u64, pos),
+            Option.Some(run_slice_str(tok, pos + 1u64, tok.len())),
+        ),
+        .None => (tok.clone(), Option.None<str>),
+    }
+}
+
+priv fn run_take_val(flag: str, move inline_val: Option<str>, args: [str], idx: u64) -> (str, u64) fails { CliError } {
+    match move inline_val {
+        .Some(v) => (move v, idx + 1u64),
+        .None => {
+            if idx + 1u64 >= args.len() {
+                fail CliError.InvalidArgs {
+                    message: "option '${flag}' requires a value",
+                }
+            }
+            (args[idx + 1u64].clone(), idx + 2u64)
+        },
+    }
+}
+
+/// Parse `--seeds START:COUNT` (defaults to `0:1000` when omitted).
+pub fn parse_seed_range(raw: str) -> (u64, u64) fails { CliError } {
+    let .Some(colon) = run_find_byte(raw, 58u8) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --seeds range '${raw}' (expected START:COUNT)",
+        }
+    }
+    let start_s = run_slice_str(raw, 0u64, colon)
+    let count_s = run_slice_str(raw, colon + 1u64, raw.len())
+    let .Some(start) = parse_u64_strict(start_s) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --seeds start '${start_s}' (expected unsigned 64-bit integer)",
+        }
+    }
+    let .Some(count) = parse_u64_strict(count_s) else {
+        fail CliError.InvalidArgs {
+            message: "invalid --seeds count '${count_s}' (expected unsigned 64-bit integer)",
+        }
+    }
+    if count == 0u64 {
+        fail CliError.InvalidArgs {
+            message: "invalid --seeds count 0 (must be >= 1)",
+        }
+    }
+    if start > 18_446_744_073_709_551_615u64 - (count - 1u64) {
+        fail CliError.InvalidArgs {
+            message: "invalid --seeds range '${raw}' (start + count overflows u64)",
+        }
+    }
+    (start, count)
+}
+
+/// Parse `bloodline run` arguments (excluding the leading `"run"`).
+pub fn parse_run_args(args: [str]) -> RunOptions fails { CliError } {
+    let cb = ConfigBuilder.new()
+    let seed_start: u64 = 0u64
+    let seed_count: u64 = 1_000u64
+    let workers = Option.None<u64>
+    let keep_going = false
+    let json = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        match ConfigBuilder.try_consume(mut cb, args, i)? {
+            .Some(next) => {
+                i = next
+                continue
+            },
+            .None => {},
+        }
+        let tok = args[i].clone()
+        let (flag, inline_val) = run_split_eq(tok)
+        if flag == "--seeds" {
+            let (val, next) = run_take_val(flag, move inline_val, args, i)?
+            let (s, c) = parse_seed_range(val)?
+            seed_start = s
+            seed_count = c
+            i = next
+            continue
+        }
+        if flag == "--workers" {
+            let (val, next) = run_take_val(flag, move inline_val, args, i)?
+            let .Some(w) = parse_u64_strict(val) else {
+                fail CliError.InvalidArgs {
+                    message: "invalid --workers value '${val}' (expected positive integer)",
+                }
+            }
+            if w == 0u64 {
+                fail CliError.InvalidArgs {
+                    message: "invalid --workers value 0 (must be >= 1)",
+                }
+            }
+            workers = Option.Some(w)
+            i = next
+            continue
+        }
+        if flag == "--keep-going" {
+            if inline_val.is_some() {
+                fail CliError.InvalidArgs {
+                    message: "flag '--keep-going' does not take a value",
+                }
+            }
+            keep_going = true
+            i += 1u64
+            continue
+        }
+        if flag == "--json" {
+            if inline_val.is_some() {
+                fail CliError.InvalidArgs {
+                    message: "flag '--json' does not take a value",
+                }
+            }
+            json = true
+            i += 1u64
+            continue
+        }
+        fail CliError.InvalidArgs {
+            message: "unknown option '${flag}' for run",
+        }
+    }
+
+    let cfg = ConfigBuilder.build(cb)?
+    RunOptions {
+        cfg,
+        seed_start,
+        seed_count,
+        workers,
+        keep_going,
+        json,
+    }
+}
+
+priv fn run_violation_location(log_bytes: [u8]) -> (u64, u64) {
+    let records = match try bloodline.decode_log(log_bytes) {
+        .Ok(ev_log) => ev_log.records,
+        .Err(_) => return (0u64, 0u64),
+    }
+    let i: u64 = 0u64
+    while i < records.len() {
+        if records[i].kind == bloodline.RecordKind.Violation {
+            let trig = if i > 0u64 { i - 1u64 } else { 0u64 }
+            return (trig, records[i].time_us)
+        }
+        i += 1u64
+    }
+    (0u64, 0u64)
+}
+
+/// Execute a single seed from its 80-byte encoded config (`Portable`-friendly for parallel workers).
+priv fn execute_seed_from_bytes(cfg_bytes: [u8; 80], seed: u64) -> SeedOutcome {
+    let cfg = match try bloodline.Config.decode(cfg_bytes) {
+        .Ok(c) => c,
+        .Err(_) => bloodline.Config.profile(.Echo, .Calm),
+    }
+    let res = match try bloodline_examples.run_protocol(cfg, seed, bloodline.FaultFilter.All, false) {
+        .Ok(r) => r,
+        .Err(_) => return SeedOutcome {
+            seed,
+            steps: 0u64,
+            records: 0u64,
+            trace_hash: 0u64,
+            has_violation: false,
+            viol_kind: bloodline.ViolationKind.MalformedObservation,
+            viol_node: 0u8,
+            viol_aux: 0u32,
+            viol_a: 0u64,
+            viol_b: 0u64,
+            viol_event_index: 0u64,
+            viol_time_us: 0u64,
+            faults: FaultCounts.zero(),
+        },
+    }
+
+    let faults = count_fired_faults(res.faults)
+    match res.violation {
+        .None => SeedOutcome {
+            seed,
+            steps: res.steps,
+            records: res.records,
+            trace_hash: res.trace_hash,
+            has_violation: false,
+            viol_kind: bloodline.ViolationKind.MalformedObservation,
+            viol_node: 0u8,
+            viol_aux: 0u32,
+            viol_a: 0u64,
+            viol_b: 0u64,
+            viol_event_index: 0u64,
+            viol_time_us: 0u64,
+            faults,
+        },
+        .Some(v) => {
+            // Re-run only this failing seed with `keep_log = true` to get exact event_index & time_us.
+            let (ev_idx, t_us) = match try bloodline_examples.run_protocol(cfg, seed, bloodline.FaultFilter.All, true) {
+                .Ok(r_log) => run_violation_location(r_log.log),
+                .Err(_) => (0u64, res.virtual_us),
+            }
+            SeedOutcome {
+                seed,
+                steps: res.steps,
+                records: res.records,
+                trace_hash: res.trace_hash,
+                has_violation: true,
+                viol_kind: v.kind,
+                viol_node: v.node,
+                viol_aux: v.aux,
+                viol_a: v.a,
+                viol_b: v.b,
+                viol_event_index: ev_idx,
+                viol_time_us: t_us,
+                faults,
+            }
+        },
+    }
+}
+
+priv fn outcome_to_failure(o: SeedOutcome) -> FailureReport {
+    FailureReport {
+        seed: o.seed,
+        violation: bloodline.Violation {
+            kind: o.viol_kind,
+            node: o.viol_node,
+            aux: o.viol_aux,
+            a: o.viol_a,
+            b: o.viol_b,
+        },
+        event_index: o.viol_event_index,
+        time_us: o.viol_time_us,
+        trace_hash: o.trace_hash,
+    }
+}
+
+/// Mutable accumulator for deterministic batch-by-batch campaign reduction.
+priv struct CampaignAcc {
+    completed: u64,
+    total_events: u64,
+    total_faults: FaultCounts,
+    failures: Vec<FailureReport>,
+}
+
+priv fn campaign_acc_new() -> CampaignAcc {
+    CampaignAcc {
+        completed: 0u64,
+        total_events: 0u64,
+        total_faults: FaultCounts.zero(),
+        failures: Vec.new<FailureReport>(),
+    }
+}
+
+/// Apply an ascending-order batch of `SeedOutcome`s to `acc`.
+/// Returns `true` if the campaign should stop (found lowest failing seed with `!keep_going`).
+priv fn campaign_acc_apply_batch(mut acc: CampaignAcc, batch: [SeedOutcome], keep_going: bool) -> bool {
+    let k: u64 = 0u64
+    while k < batch.len() {
+        let o = batch[k]
+        acc.completed += 1u64
+        acc.total_events += o.steps
+        acc.total_faults = FaultCounts.add(acc.total_faults, o.faults)
+        if o.has_violation {
+            acc.failures.push(outcome_to_failure(o))
+            if !keep_going {
+                return true
+            }
+        }
+        k += 1u64
+    }
+    false
+}
+
+/// Run a deterministic batched campaign over `[seed_start, seed_start + seed_count)` using
+/// `workers` parallel workers (`std.tasks.for_n_bounded` in batches of 64 seeds).
+/// Guarantees identical `CampaignSummary` regardless of `workers` (1, 2, 8, ...).
+priv fn run_campaign(
+    cfg_bytes: [u8; 80],
+    seed_start: u64,
+    seed_count: u64,
+    workers: u64,
+    keep_going: bool,
+    print_seeds_on_single: bool,
+    show_progress: bool,
+) -> CampaignSummary needs { std.tasks.Tasks, std.sys.Stdio } {
+    let acc = campaign_acc_new()
+    let done_offset: u64 = 0u64
+    let stopped = false
+    let last_progress_ns = std.perf.now_ns()
+
+    while done_offset < seed_count && !stopped {
+        let rem = seed_count - done_offset
+        let batch_len = if rem < RUN_BATCH_SIZE { rem } else { RUN_BATCH_SIZE }
+        let batch_start = seed_start + done_offset
+
+        if workers <= 1u64 {
+            let k: u64 = 0u64
+            while k < batch_len {
+                let s = batch_start + k
+                if print_seeds_on_single {
+                    write_stderr("seed ${s}\n")
+                }
+                let o = execute_seed_from_bytes(cfg_bytes, s)
+                let single: [SeedOutcome; 1] = [o]
+                if campaign_acc_apply_batch(mut acc, single, keep_going) {
+                    stopped = true
+                    break
+                }
+                k += 1u64
+            }
+        } else {
+            let batch_results = std.tasks.for_n_bounded<SeedOutcome>(batch_len, workers, { offset =>
+                execute_seed_from_bytes(cfg_bytes, batch_start + offset)
+            })
+            if campaign_acc_apply_batch(mut acc, batch_results, keep_going) {
+                stopped = true
+            }
+        }
+
+        done_offset += batch_len
+
+        if show_progress && !stopped && done_offset < seed_count {
+            let now_ns = std.perf.now_ns()
+            if now_ns >= last_progress_ns && (now_ns - last_progress_ns) >= PROGRESS_INTERVAL_NS {
+                write_stderr("\rprogress: ${acc.completed}/${seed_count} seeds (${acc.failures.len()} failures)")
+                last_progress_ns = now_ns
+            }
+        }
+    }
+
+    if show_progress {
+        write_stderr("\rprogress: ${acc.completed}/${seed_count} seeds (${acc.failures.len()} failures)\n")
+    }
+
+    CampaignSummary {
+        seed_start,
+        seed_count,
+        completed: acc.completed,
+        total_events: acc.total_events,
+        faults: acc.total_faults,
+        failures: acc.failures,
+    }
+}
+
+priv fn format_ms_sec_run(time_us: u64) -> str {
+    let secs = time_us / 1_000_000u64
+    let ms = (time_us % 1_000_000u64) / 1_000u64
+    let d0 = (ms / 100u64) % 10u64
+    let d1 = (ms / 10u64) % 10u64
+    let d2 = ms % 10u64
+    "${secs}.${d0}${d1}${d2}s"
+}
+
+/// Format `bloodline.run/1` JSON output for `bloodline run --json` (RFC-0013).
+pub fn format_run_json(cfg: bloodline.Config, summary: CampaignSummary, elapsed_ms: u64) -> str {
+    let cfg_b64 = bloodline.Config.encode_base64url(cfg)
+    let out = Vec.new<u8>()
+    let prefix = "{\"schema\":\"bloodline.run/1\",\"engine_version\":\"${ENGINE_VERSION}\",\"config\":\"${cfg_b64}\",\"seeds\":{\"start\":\"${summary.seed_start}\",\"count\":\"${summary.seed_count}\",\"completed\":\"${summary.completed}\"},\"failures\":["
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        out.push(prefix.byte(i))
+        i += 1u64
+    }
+
+    let f_idx: u64 = 0u64
+    while f_idx < summary.failures.len() {
+        if f_idx > 0u64 {
+            out.push(44u8) // ','
+        }
+        let f = summary.failures[f_idx]
+        let kind_code = bloodline.ViolationKind.code(f.violation.kind)
+        let kind_name = violation_kind_name(f.violation.kind)
+        let hash_hex = bloodline.hex64(f.trace_hash)
+        let entry = "{\"seed\":\"${f.seed}\",\"kind\":${kind_code},\"name\":\"${kind_name}\",\"event_index\":${f.event_index},\"time_us\":\"${f.time_us}\",\"trace_hash\":\"${hash_hex}\"}"
+        let j: u64 = 0u64
+        while j < entry.len() {
+            out.push(entry.byte(j))
+            j += 1u64
+        }
+        f_idx += 1u64
+    }
+
+    let suffix = "],\"events\":\"${summary.total_events}\",\"elapsed_ms\":${elapsed_ms}}\n"
+    let k: u64 = 0u64
+    while k < suffix.len() {
+        out.push(suffix.byte(k))
+        k += 1u64
+    }
+
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Format human-readable text output for `bloodline run` (RFC-0013).
+pub fn format_run_text(cfg: bloodline.Config, summary: CampaignSummary, elapsed_ms: u64) -> str {
+    let cfg_b64 = bloodline.Config.encode_base64url(cfg)
+    let out = Vec.new<u8>()
+    let f_idx: u64 = 0u64
+    while f_idx < summary.failures.len() {
+        let f = summary.failures[f_idx]
+        let name = violation_kind_name(f.violation.kind)
+        let t_str = format_ms_sec_run(f.time_us)
+        let block = "seed ${f.seed}: ${name} at event ${f.event_index} (t=${t_str}, node ${f.violation.node}, aux ${f.violation.aux})\n  replay: bloodline replay --chaos ${cfg_b64} --seed ${f.seed}\n  shrink: bloodline shrink --chaos ${cfg_b64} --seed ${f.seed}\n  view:   https://abdelstark.github.io/bloodline/play/?seed=${f.seed}&chaos=${cfg_b64}\n"
+        let j: u64 = 0u64
+        while j < block.len() {
+            out.push(block.byte(j))
+            j += 1u64
+        }
+        f_idx += 1u64
+    }
+
+    let fc = summary.faults
+    let tail = "completed ${summary.completed}/${summary.seed_count} seeds (${summary.total_events} events, ${summary.failures.len()} failure(s)) in ${elapsed_ms}ms\nfaults: drop=${fc.drop_n} dup=${fc.dup_n} reorder=${fc.reorder_n} partition=${fc.partition_n} crash=${fc.crash_n} clock_jump=${fc.clock_jump_n} disk_lose=${fc.disk_lose_n} disk_tear=${fc.disk_tear_n} rollback=${fc.rollback_n} drift=${fc.drift_n}\n"
+    let k: u64 = 0u64
+    while k < tail.len() {
+        out.push(tail.byte(k))
+        k += 1u64
+    }
+
+    match try std.text.from_utf8(out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Execute `bloodline run` with deterministic parallel seed exploration (RFC-0013).
+pub fn execute_run(args: [str]) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let opts = parse_run_args(args)?
+    // Fail fast if protocol is not yet bundled in bloodline_examples.
+    if opts.cfg.protocol != bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo) {
+        fail CliError.InvalidConfig {
+            message: "protocol code ${opts.cfg.protocol} is not available yet (supported: echo)",
+        }
+    }
+
+    let cfg_bytes = bloodline.Config.encode(opts.cfg)
+    let start_ns = std.perf.now_ns()
+    let show_progress = std.sys.Stdio.is_tty(2i32)
+
+    let pool_w = std.tasks.Tasks.width()
+    let workers = match opts.workers {
+        .Some(w) => w,
+        .None => if pool_w > 0u64 { pool_w } else { 1u64 },
+    }
+    let print_each_seed = workers <= 1u64
+    let summary = run_campaign(
+        cfg_bytes,
+        opts.seed_start,
+        opts.seed_count,
+        workers,
+        opts.keep_going,
+        print_each_seed,
+        show_progress,
+    )
+
+    let end_ns = std.perf.now_ns()
+    let elapsed_ms = if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+
+    let has_failures = summary.failures.len() > 0u64
+    let stdout_text = if opts.json {
+        format_run_json(opts.cfg, summary, elapsed_ms)
+    } else {
+        format_run_text(opts.cfg, summary, elapsed_ms)
+    }
+    write_stdout(stdout_text)?
+
+    if has_failures {
+        EXIT_VIOLATION
+    } else {
+        EXIT_OK
+    }
+}
