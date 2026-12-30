@@ -1,0 +1,173 @@
+namespace bloodline_examples
+
+/// Typed error returned by `run_protocol` when a protocol is not yet bundled (RFC-0003).
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    NotAvailable { protocol: u8 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct EchoNodeState {
+    count: u64,
+    end_off: u64,
+}
+
+priv fn echo_slots_new() -> std.sync.Shared<std.sync.Mutex<[EchoNodeState; 8]>> {
+    let init = EchoNodeState { count: 0u64, end_off: 0u64 }
+    std.sync.Shared.new_mutex<[EchoNodeState; 8]>([init; 8])
+}
+
+priv fn echo_slots_free(move st: std.sync.Shared<std.sync.Mutex<[EchoNodeState; 8]>>) {
+    std.sync.Shared.release_mutex<[EchoNodeState; 8]>(move st)
+}
+
+priv fn put_u32_le_12(mut out: [u8; 12], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_le_12(mut out: [u8; 12], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        out[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn put_u64_le_24(mut out: [u8; 24], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        out[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+/// Echo conformance workload exercising every engine operation (RFC-0012#echo-workload).
+pub layer Echo(node_count: u8): bloodline.Protocol needs {
+    bloodline.Net,
+    bloodline.Disk,
+    bloodline.Clock,
+    bloodline.Rng,
+    bloodline.Probe,
+} {
+    let st: std.sync.Shared<std.sync.Mutex<[EchoNodeState; 8]>> = echo_slots_new()
+    defer echo_slots_free(move st)
+
+    fn boot(node: bloodline.NodeId) fails { bloodline.Crash } {
+        let idx: u64 = node.to_u64()
+        let file0_size = bloodline.Disk.size(0u8)
+        let d = bloodline.Rng.below(10_000u64)
+        std.sync.Shared.with_mutex<[EchoNodeState; 8], ()>(st) { mut slots =>
+            slots[idx] = EchoNodeState { count: 0u64, end_off: file0_size }
+        }
+        bloodline.Clock.set_timer(0u8, 10_000u64 + d)
+    }
+
+    fn on_request(node: bloodline.NodeId, id: u32, arg: u64) fails { bloodline.Crash } {
+        let idx: u64 = node.to_u64()
+        let me: u8 = node
+        let mono = bloodline.Clock.mono_us()
+        let rec: [u8; 24] = [0u8; 24]
+        put_u64_le_24(mut rec, 0u64, id.to_u64())
+        put_u64_le_24(mut rec, 8u64, arg)
+        put_u64_le_24(mut rec, 16u64, mono)
+
+        let write_off = std.sync.Shared.with_mutex<[EchoNodeState; 8], u64>(st) { mut slots =>
+            let off = slots[idx].end_off
+            slots[idx].end_off = off + 24u64
+            off
+        }
+
+        bloodline.Disk.write(0u8, write_off, rec)?
+        if (id % 2u32) == 0u32 {
+            bloodline.Disk.fsync(0u8)?
+        }
+
+        let wall = bloodline.Clock.wall_us()
+        let msg: [u8; 12] = [0u8; 12]
+        put_u32_le_12(mut msg, 0u64, id)
+        put_u64_le_12(mut msg, 4u64, wall)
+
+        for peer in 0u8..node_count {
+            if peer != me {
+                bloodline.Net.send(bloodline.NodeId(peer), msg)?
+            }
+        }
+    }
+
+    fn on_message(node: bloodline.NodeId, from: bloodline.NodeId, payload: [u8]) fails { bloodline.Crash } {
+        let _ = from
+        let idx: u64 = node.to_u64()
+        let next_count = std.sync.Shared.with_mutex<[EchoNodeState; 8], u64>(st) { mut slots =>
+            let c = slots[idx].count + 1u64
+            slots[idx].count = c
+            c
+        }
+
+        let slice = Vec.new<u8>()
+        let plen = payload.len()
+        if plen > 4u64 {
+            let end = if plen < 12u64 { plen } else { 12u64 }
+            for i in 4u64..end {
+                slice.push(payload[i])
+            }
+        }
+        let off = (next_count % 128u64) * 8u64
+        bloodline.Disk.write(1u8, off, slice)?
+        if (next_count % 4u64) == 0u64 {
+            bloodline.Disk.fsync(1u8)?
+        }
+        let rem16 = next_count % 16u64
+        if rem16 == 0u64 {
+            bloodline.Clock.cancel_timer(0u8)
+        } else if rem16 == 8u64 {
+            bloodline.Clock.set_timer(0u8, 5_000u64)
+        }
+    }
+
+    fn on_timer(node: bloodline.NodeId, timer: bloodline.TimerId) fails { bloodline.Crash } {
+        let _ = node
+        if timer != 0u8 {
+            return
+        }
+        let r = bloodline.Rng.next_u64()
+        let o = bloodline.Rng.below(4_096u64)
+        let fill_byte = (r & 255u64).to_u8()
+        let buf = Vec.filled(700u64, fill_byte)
+        bloodline.Disk.write(2u8, o, buf)?
+        if (r & 256u64) != 0u64 {
+            bloodline.Disk.fsync(2u8)?
+        }
+        let d = bloodline.Rng.below(10_000u64)
+        bloodline.Clock.set_timer(0u8, 10_000u64 + d)
+    }
+
+    fn on_crash(node: bloodline.NodeId) {
+        let idx: u64 = node.to_u64()
+        std.sync.Shared.with_mutex<[EchoNodeState; 8], ()>(st) { mut slots =>
+            slots[idx] = EchoNodeState { count: 0u64, end_off: 0u64 }
+        }
+    }
+}
+
+priv layer EchoNoopMonitor(): bloodline.Monitor {
+    fn observe(r: bloodline.LogRecord) -> Option<bloodline.Violation> {
+        let _ = r
+        Option.None<bloodline.Violation>
+    }
+}
+
+/// Run a bundled protocol selected from `cfg` with no external service needs (RFC-0003#entry-point).
+/// Returns `ProtocolError.NotAvailable` for Raft and Vein until those protocols land.
+pub fn run_protocol(
+    cfg: bloodline.Config,
+    seed: u64,
+    filter: bloodline.FaultFilter,
+    keep_log: bool,
+) -> bloodline.RunResult fails { ProtocolError } {
+    if cfg.protocol == bloodline.ProtocolKind.code(bloodline.ProtocolKind.Echo) {
+        provide { bloodline.Sim, Echo(cfg.nodes), EchoNoopMonitor() } {
+            bloodline.run(cfg, seed, filter, keep_log)
+        }
+    } else {
+        fail ProtocolError.NotAvailable { protocol: cfg.protocol }
+    }
+}
