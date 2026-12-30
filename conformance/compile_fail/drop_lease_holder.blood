@@ -1,0 +1,11 @@
+// expect: linear_not_consumed
+// at: cf.drops_holder
+namespace cf
+
+linear struct Holder {
+    lease: bloodline.Lease,
+}
+
+fn drops_holder() {
+    let h = Holder { lease: bloodline.Lease.acquire(1u32, 2u64) }
+}

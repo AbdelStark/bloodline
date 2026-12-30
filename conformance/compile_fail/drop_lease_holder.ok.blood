@@ -1,0 +1,11 @@
+namespace cf
+
+linear struct Holder {
+    lease: bloodline.Lease,
+}
+
+fn drops_holder() -> u32 {
+    let h = Holder { lease: bloodline.Lease.acquire(1u32, 2u64) }
+    let Holder { lease } = move h
+    bloodline.Lease.release(move lease)
+}

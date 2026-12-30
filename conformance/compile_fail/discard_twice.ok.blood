@@ -1,0 +1,6 @@
+namespace cf
+
+fn discards_twice() {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.discard(move b)
+}

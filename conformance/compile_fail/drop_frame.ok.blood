@@ -1,0 +1,6 @@
+namespace cf
+
+fn drops_frame() {
+    let f = bloodline.Frame.new(1u8, [1u8].to_vec())
+    bloodline.Frame.discard(move f)
+}

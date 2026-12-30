@@ -1,0 +1,7 @@
+// expect: service_wiring
+// at: cf.uses_unsafe
+namespace cf
+
+fn uses_unsafe() {
+    provide { std.Unsafe } { }
+}

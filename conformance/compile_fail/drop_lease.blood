@@ -1,0 +1,7 @@
+// expect: linear_not_consumed
+// at: cf.drops_lease
+namespace cf
+
+fn drops_lease() {
+    let l = bloodline.Lease.acquire(1u32, 100u64)
+}

@@ -1,0 +1,5 @@
+namespace cf
+
+fn host_clock() -> u64 needs { bloodline.Clock } {
+    bloodline.Clock.mono_us()
+}

@@ -1,0 +1,6 @@
+namespace cf
+
+fn errdefer_guard(mut w: bloodline.Wal) needs { bloodline.Disk } fails { bloodline.Crash } {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.commit(move b, mut w)?
+}

@@ -1,0 +1,5 @@
+namespace cf
+
+fn missing_needs_net() needs { bloodline.Net } fails { bloodline.Crash } {
+    bloodline.Net.send(1u8, [1u8])?
+}

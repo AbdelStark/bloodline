@@ -1,0 +1,6 @@
+namespace cf
+
+fn drops_batch() {
+    let b = bloodline.WalBatch.begin()
+    bloodline.WalBatch.discard(move b)
+}

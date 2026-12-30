@@ -1,0 +1,7 @@
+// expect: unhandled_failure
+// at: cf.undeclared_crash
+namespace cf
+
+fn undeclared_crash() needs { bloodline.Net } {
+    bloodline.Net.send(1u8, [1u8])?
+}

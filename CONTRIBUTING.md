@@ -7,7 +7,8 @@
 3. Run local validation before opening a pull request:
    - `blood check && blood lint && blood test`
    - `node scripts/check-links.mjs`
-   - `node conformance/gates.mjs` (once present)
+   - `node conformance/gates.mjs`
+   - `node conformance/compile_fail.mjs`
    - `node conformance/compare.mjs` for engine changes (once present)
 4. A change in an accepted decision requires editing its RFC in a `spec-change` pull request. Replacing a decision requires a new RFC, with the old RFC marked `Superseded by RFC-NNNN`.
 5. All required checks must pass before merge.
@@ -49,6 +50,18 @@ Reviewers check every change against [docs/spec/07-testing-strategy.md](docs/spe
 - **TEST-3.** A campaign asserts that it reached the interesting states, not only that it found nothing.
 - **TEST-4.** A bug found by a campaign becomes a line in `conformance/seeds.tsv` or a unit test before it is fixed.
 - **TEST-5.** Expected values come from the RFC, from Lean or from a hand calculation, never from the code under test.
+
+### Adding a compile-fail case
+
+Every compiler refusal that `bloodline` relies on (FR2 capability purity, FR4 linear token consumption, privacy sealing, effect boundaries) has a negative test under `conformance/compile_fail/`:
+
+1. Create `conformance/compile_fail/<name>.blood` starting with the two RFC-0012 directives:
+   ```blood
+   // expect: linear_not_consumed
+   // at: cf.drops_batch
+   ```
+2. Create the corrected passing twin `conformance/compile_fail/<name>.ok.blood` so the case cannot pass due to an unrelated syntax or type error.
+3. Run `node conformance/compile_fail.mjs` and confirm both the refusal and its passing twin succeed.
 
 ## Licence
 

@@ -1,0 +1,6 @@
+namespace cf
+
+fn drops_lease() -> u32 {
+    let l = bloodline.Lease.acquire(1u32, 100u64)
+    bloodline.Lease.release(move l)
+}
