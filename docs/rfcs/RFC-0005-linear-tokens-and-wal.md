@@ -182,7 +182,7 @@ Runtime cases:
 
 ## Open Questions
 
-- **OQ-1: Lean proof of WAL-1 to WAL-3.** The Raft proof treats persisted state as an atomic value, and the log is what justifies that. In v0.1 the justification is by test. Owner: AbdelStark. Resolution: decide at the M3 review whether to schedule the proof for v0.2.
+- **OQ-1: Lean proof of WAL-1 to WAL-3 (Resolved: scheduled for v0.2).** Based on the M1 Lean proof effort without Mathlib (DISK-1 to DISK-3, VEIN-1, VEIN-2, RAFT-1, RAFT-2, and the `VoteAmnesia` counterexample), proving WAL-1 to WAL-3 directly over the byte-level CRC-32C chain, incarnation monotonicity, and sector-fragment disk semantics is estimated at roughly 400 to 600 lines of Lean (primarily framing `Wal.open` over `Disk.applyCrash` and `crc32c` prefix stability). In v0.1.0, WAL-1 to WAL-3 remain justified by the M2 runtime suite in `core/wal_tests.blood` (all 16 fragment fates across 4 crash operations for logs up to three records, the explicit A/B/C torn-record scenario, and 10,000 random append, crash, and reopen sequences) plus 256-run byte-for-byte Lean differential conformance. Decision: keep v0.1.0 unblocked and schedule the Lean proof of WAL-1 to WAL-3 for v0.2.
 
 ## References
 

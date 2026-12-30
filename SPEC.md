@@ -63,7 +63,7 @@ This file is the entry point. [PRD.md](PRD.md) states intent, `docs/spec/` state
 
 | ID | Question | Owner | Resolution |
 |---|---|---|---|
-| OQ-1 | Prove the write-ahead log properties in Lean? | AbdelStark | M3 review; candidate for v0.2 ([RFC-0005](docs/rfcs/RFC-0005-linear-tokens-and-wal.md#open-questions)) |
+| OQ-1 | Prove the write-ahead log properties in Lean? | AbdelStark | Resolved: scheduled for v0.2; v0.1.0 relies on exhaustive WAL tests and differential conformance ([RFC-0005](docs/rfcs/RFC-0005-linear-tokens-and-wal.md#open-questions)) |
 | OQ-2 | Shrink thresholds for the planted bugs | AbdelStark | Resolved: at most 20 faults (`AckBeforeFsync`) and 64 faults (`VoteAmnesia`) within 2,000 runs at the golden seeds ([RFC-0008](docs/rfcs/RFC-0008-trace-shrinker.md#open-questions)) |
 | OQ-3 | Will `sanguine` accept `bloodline.Disk` under `VeinState`? | AbdelStark | At `sanguine`'s first tagged release, before v0.1.0 ([RFC-0010](docs/rfcs/RFC-0010-vein-recovery.md#open-questions)) |
 
