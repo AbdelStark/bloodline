@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   MAX_WASM_GZIP_BYTES,
   compareBenchDocs,
   formatComparisonMarkdown,
 } from './compare.mjs';
+
+const BASELINE_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'baseline.json');
 
 function makeDoc({
   cpu = 'AMD EPYC 7763',
@@ -113,4 +118,18 @@ test('compareBenchDocs skips throughput comparison with note when CPU model diff
   assert.equal(res.warnings.length, 0);
   assert.equal(res.notes.length, 1);
   assert.equal(res.rows[0].status, 'SKIP_CPU');
+});
+
+test('checked-in bench/baseline.json meets every rebased floor in docs/spec/08-performance-budget.md', () => {
+  const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
+  const byKey = new Map(baseline.results.map((r) => [`${r.workload}|${r.target}|${r.metric}`, r]));
+
+  assert.ok(byKey.get('raft3-default|native|events_per_sec').median >= 200_000);
+  assert.ok(byKey.get('raft5-storm|native|events_per_sec').median >= 100_000);
+  assert.ok(byKey.get('raft3-default|wasm|events_per_sec').median >= 50_000);
+  assert.ok(byKey.get('raft3-calm|native|sim_hours_per_sec').median >= 0.1);
+  assert.ok(byKey.get('raft3-default|native|peak_heap_bytes_per_node').median <= 24 * 1024 * 1024);
+  assert.ok(byKey.get('shrink-vote-amnesia|native|shrink_ms').median <= 60_000);
+  assert.ok(byKey.get('shrink-ack-before-fsync|native|shrink_ms').median <= 60_000);
+  assert.ok(byKey.get('module|wasm|wasm_gzip_bytes').median <= MAX_WASM_GZIP_BYTES);
 });

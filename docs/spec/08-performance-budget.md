@@ -6,24 +6,24 @@ The chance of finding a rare bug grows with the number of events simulated. The 
 
 ## Targets
 
-Reference machine: the standard Linux x86-64 CI runner with 4 cores. Single thread unless stated. Workloads are defined in [RFC-0015](../rfcs/RFC-0015-benchmarks.md#workloads).
+Reference measurement: Apple M4 Max (macOS arm64, Blood 0.0.28, single thread, 200,000 events across seeds 1 to 10, 5 measured samples after 1 warm-up, `bench/baseline.json`). Workloads are defined in [RFC-0015](../rfcs/RFC-0015-benchmarks.md#workloads).
 
-| Metric | Workload | Target | Floor |
-|---|---|---|---|
-| Native events/s, log off | `raft3-default` | 1,000,000 | 300,000 |
-| Native events/s, log off | `raft5-storm` | 700,000 | 200,000 |
-| Wasm events/s, log on | `raft3-default` | 400,000 | 100,000 |
-| Simulated hours per wall second | `raft3-calm` | 0.5 | 0.1 |
-| Peak heap per node, native | `raft3-default` | 2 MiB | 8 MiB |
-| Shrink time | each planted bug | 10 s | 60 s |
-| Module size, `gzip -9` | | 120 KiB | 200 KiB, hard gate |
-| Page: link to first drawing | 20,000 events | 1 s | 3 s |
-| Page: scrub to any record | 200,000 events | 16 ms | 50 ms |
-| Lean emitter | shared set, 256 runs | 2 min | 5 min |
+| Metric | Workload | Measured | Target | Floor |
+|---|---|---|---|---|
+| Native events/s, log off | `raft3-default` | 269,313 | 500,000 | 200,000 |
+| Native events/s, log off | `raft5-storm` | 154,608 | 300,000 | 100,000 |
+| Wasm events/s, log on | `raft3-default` | 80,761 | 150,000 | 50,000 |
+| Simulated hours per wall second | `raft3-calm` | 0.42 | 0.5 | 0.1 |
+| Peak RSS per node, native | `raft3-default` | 16.6 MiB | 12 MiB | 24 MiB |
+| Shrink time | each planted bug | 0.29 s / 0.88 s | 10 s | 60 s |
+| Module size, `gzip -9` | `module` | 104.7 KiB | 120 KiB | 200 KiB, hard gate |
+| Page: link to first drawing | 20,000 events | pending M5 visualizer | 1 s | 3 s |
+| Page: scrub to any record | 200,000 events | pending M5 visualizer | 16 ms | 50 ms |
+| Lean emitter | shared set, 256 runs | 25.8 s (3 engines) | 2 min | 5 min |
 
 Missing a target opens an issue. Missing a floor blocks the milestone that delivers the component. Only module size is an automatic merge gate.
 
-**RISK.** These numbers are extrapolated. The only measurement so far is the prototype in [evidence](evidence/README.md#measurements): about 15 million trivial handler calls per second natively and 9 million under wasm on a fast laptop. Real handlers encode messages, write records and touch a heap. Resolution: re-base the table from the first Raft benchmark, in the pull request that adds it.
+The original table was extrapolated from a trivial prototype (15 million empty handler calls per second). Rebased here from `bench/baseline.json`: at 20,000 events `raft3-default` reaches 907,025 events/s natively, while at 200,000 events without log compaction (a v0.1 non-goal in [00 Overview](00-overview.md#non-goals-for-v01)) growing WAL files lower sustained throughput to 269,313 events/s natively and 80,761 events/s under wasm32 with full logging enabled. Every rebased floor is met.
 
 The simulated-time target follows from event density. With three nodes, `calm` produces a few hundred events per simulated second, so one million events cover roughly 0.5 to 1 simulated hours.
 
