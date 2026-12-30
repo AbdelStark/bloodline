@@ -1,0 +1,313 @@
+{
+  "schema": "bloodline.bench/1",
+  "engine_version": "0.1.0",
+  "commit": "714737fff41927b10e975f64e5f761b5fd79912a",
+  "toolchain": "0.0.28",
+  "timestamp": "2026-12-30T21:31:12Z",
+  "runner": {
+    "os": "macos",
+    "arch": "arm64",
+    "cpu": "Apple M4 Max",
+    "cores": 16,
+    "ci": false
+  },
+  "results": [
+    {
+      "workload": "raft3-calm",
+      "target": "native",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 563086.21,
+      "q1": 559084.5,
+      "q3": 574848.77,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-calm",
+      "target": "native",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.42,
+      "q1": 0.42,
+      "q3": 0.43,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-calm",
+      "target": "native",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 13380266.67,
+      "q1": 13369344,
+      "q3": 13620565.33,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "native",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 269313.01,
+      "q1": 267903.64,
+      "q3": 270689.04,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "native",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.22,
+      "q1": 0.22,
+      "q3": 0.22,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "native",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 17432576,
+      "q1": 17432576,
+      "q3": 17432576,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "native",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 154607.92,
+      "q1": 153352.74,
+      "q3": 154913.62,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "native",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.09,
+      "q1": 0.09,
+      "q3": 0.09,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "native",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 10587340.8,
+      "q1": 10587340.8,
+      "q3": 10587340.8,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "native",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 2260053,
+      "q1": 2259720.51,
+      "q3": 2272311.87,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "native",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 11.93,
+      "q1": 11.93,
+      "q3": 12,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "native",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 52936704,
+      "q1": 52936704,
+      "q3": 52936704,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "shrink-vote-amnesia",
+      "target": "native",
+      "metric": "shrink_ms",
+      "unit": "ms",
+      "samples": 5,
+      "median": 292.61,
+      "q1": 290.56,
+      "q3": 292.74,
+      "trace_hash": "1f3caf2e5cb12f54"
+    },
+    {
+      "workload": "shrink-ack-before-fsync",
+      "target": "native",
+      "metric": "shrink_ms",
+      "unit": "ms",
+      "samples": 5,
+      "median": 881.64,
+      "q1": 880.03,
+      "q3": 885.04,
+      "trace_hash": "53c064490095aa7d"
+    },
+    {
+      "workload": "raft3-calm",
+      "target": "wasm",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 299982.85,
+      "q1": 299980.89,
+      "q3": 300240.38,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-calm",
+      "target": "wasm",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.22,
+      "q1": 0.22,
+      "q3": 0.22,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-calm",
+      "target": "wasm",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 16580608,
+      "q1": 16580608,
+      "q3": 16580608,
+      "trace_hash": "d248bc27a9a5e5ac"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "wasm",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 80761.44,
+      "q1": 80322.94,
+      "q3": 81066.31,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "wasm",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.07,
+      "q1": 0.07,
+      "q3": 0.07,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft3-default",
+      "target": "wasm",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 94917973.33,
+      "q1": 94917973.33,
+      "q3": 94917973.33,
+      "trace_hash": "47466920f7d1f63b"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "wasm",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 37214.48,
+      "q1": 37182.85,
+      "q3": 37422.55,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "wasm",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 0.02,
+      "q1": 0.02,
+      "q3": 0.02,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "raft5-storm",
+      "target": "wasm",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 125868441.6,
+      "q1": 125868441.6,
+      "q3": 125868441.6,
+      "trace_hash": "00ad72f9d46c0166"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "wasm",
+      "metric": "events_per_sec",
+      "unit": "1/s",
+      "samples": 5,
+      "median": 619914.61,
+      "q1": 618752.91,
+      "q3": 622280.11,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "wasm",
+      "metric": "sim_hours_per_sec",
+      "unit": "h/s",
+      "samples": 5,
+      "median": 3.27,
+      "q1": 3.27,
+      "q3": 3.29,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "vein1-storm",
+      "target": "wasm",
+      "metric": "peak_heap_bytes_per_node",
+      "unit": "B",
+      "samples": 5,
+      "median": 629342208,
+      "q1": 629342208,
+      "q3": 629342208,
+      "trace_hash": "385a6678b7627586"
+    },
+    {
+      "workload": "module",
+      "target": "wasm",
+      "metric": "wasm_gzip_bytes",
+      "unit": "B",
+      "samples": 1,
+      "median": 107245,
+      "q1": 107245,
+      "q3": 107245,
+      "trace_hash": "95ff83fdd74a9e46"
+    }
+  ]
+}
