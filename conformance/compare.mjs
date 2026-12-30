@@ -13,6 +13,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  BUG_CODES,
+  PROTOCOL_CODES,
   encodeSharedConfig,
   formatGoldenTsv,
   generateGolden,
@@ -54,6 +56,152 @@ const RECORD_KIND_NAMES = Object.freeze({
 const SUPPORTED_ENGINES = new Set(['lean', 'native', 'wasm']);
 const SUPPORTED_PROTOCOLS = new Set(['echo', 'raft', 'vein']);
 const WASM_INITIAL_OUT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_RANDOM_MAX_EVENTS = 500;
+
+function splitmix64Next(state) {
+  let z = (state + 0x9e3779b97f4a7c15n) & U64_MASK;
+  const nextState = z;
+  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & U64_MASK;
+  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & U64_MASK;
+  return { value: (z ^ (z >> 31n)) & U64_MASK, state: nextState };
+}
+
+/**
+ * Validate an 80-byte RFC-0006 config Buffer against all RFC-0003 / RFC-0006 bounds.
+ * Throws an Error naming the offending field if invalid.
+ */
+export function validateConfigBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length !== 80) {
+    throw new Error(`config length must be 80 bytes, got ${buf ? buf.length : 0}`);
+  }
+  const version = buf.readUInt8(0);
+  const protocol = buf.readUInt8(1);
+  const bug = buf.readUInt8(2);
+  const nodes = buf.readUInt8(3);
+  if (version !== 1) throw new Error(`version=${version} (expected 1)`);
+  if (protocol < 1 || protocol > 3) throw new Error(`protocol=${protocol} (expected 1..3)`);
+  const maxBug = protocol === 1 ? 2 : protocol === 2 ? 1 : 0;
+  if (bug > maxBug) throw new Error(`bug=${bug} out of range for protocol ${protocol}`);
+  if (protocol === 1) {
+    if (nodes !== 3 && nodes !== 5) throw new Error(`nodes=${nodes} (expected 3 or 5 for raft)`);
+  } else if (nodes < 1 || nodes > 8) {
+    throw new Error(`nodes=${nodes} (expected 1..8)`);
+  }
+
+  const check = (name, off, lo, hi) => {
+    const v = buf.readUInt32LE(off);
+    if (v < lo || v > hi) throw new Error(`${name}=${v} out of range (${lo}..${hi})`);
+    return v;
+  };
+  check('max_events', 4, 1, 10_000_000);
+  check('epoch_us', 8, 1_000, 60_000_000);
+  const latMin = check('latency_min_us', 12, 1, 10_000_000);
+  const latMax = check('latency_max_us', 16, 1, 10_000_000);
+  if (latMin > latMax) throw new Error(`latency_min_us=${latMin} > latency_max_us=${latMax}`);
+  check('drop_ppm', 20, 0, 1_000_000);
+  check('dup_ppm', 24, 0, 1_000_000);
+  check('reorder_ppm', 28, 0, 1_000_000);
+  check('reorder_window_us', 32, 1, 60_000_000);
+  check('partition_ppm', 36, 0, 1_000_000);
+  check('partition_asym_ppm', 40, 0, 1_000_000);
+  check('crash_ppm', 44, 0, 1_000_000);
+  check('downtime_max_us', 48, 1, 60_000_000);
+  check('clock_drift_ppm', 52, 0, 100_000);
+  check('clock_jump_ppm', 56, 0, 1_000_000);
+  check('clock_jump_max_us', 60, 1, 60_000_000);
+  check('disk_lose_ppm', 64, 0, 1_000_000);
+  check('disk_tear_ppm', 68, 0, 1_000_000);
+  const rollback = check('rollback_ppm', 72, 0, 1_000_000);
+  if (protocol === 1 && rollback !== 0) throw new Error(`rollback_ppm=${rollback} must be 0 for raft`);
+  const clientInt = buf.readUInt32LE(76);
+  if (clientInt !== 0 && (clientInt < 100 || clientInt > 60_000_000)) {
+    throw new Error(`client_interval_us=${clientInt} out of range (0 or 100..60000000)`);
+  }
+}
+
+/**
+ * Deterministic RFC-0012 random differential test generator.
+ * Draws each field uniformly within RFC-0003 bounds, forcing half of all `*_ppm`
+ * probabilities to 0 or their maximum (1,000,000, or 100,000 for clock_drift_ppm).
+ */
+export function generateRandomRuns(
+  count,
+  genSeed,
+  { protocol = 'echo', maxEvents = DEFAULT_RANDOM_MAX_EVENTS } = {},
+) {
+  let state = BigInt(genSeed) & U64_MASK;
+  const next = () => {
+    const res = splitmix64Next(state);
+    state = res.state;
+    return res.value;
+  };
+  const drawRange = (lo, hi) => {
+    const span = BigInt(hi - lo + 1);
+    return lo + Number(next() % span);
+  };
+  const drawPpm = (maxPpm = 1_000_000) => {
+    const mode = next() & 3n;
+    if (mode === 0n) return 0;
+    if (mode === 1n) return maxPpm;
+    return drawRange(0, maxPpm);
+  };
+
+  const protoCode = PROTOCOL_CODES[protocol];
+  if (protoCode === undefined) {
+    throw new Error(`unsupported protocol '${protocol}'`);
+  }
+  const bugNames = Object.keys(BUG_CODES[protocol]);
+  const runs = [];
+
+  for (let i = 0; i < count; i++) {
+    const bug = bugNames[drawRange(0, bugNames.length - 1)];
+    const bugCode = BUG_CODES[protocol][bug];
+    const nodes = protocol === 'raft' ? (drawRange(0, 1) === 0 ? 3 : 5) : drawRange(1, 8);
+    const latA = drawRange(1, 10_000_000);
+    const latB = drawRange(1, 10_000_000);
+    const latMin = Math.min(latA, latB);
+    const latMax = Math.max(latA, latB);
+    const clientInterval = drawRange(0, 9) === 0 ? 0 : drawRange(100, 60_000_000);
+
+    const buf = Buffer.alloc(80);
+    buf.writeUInt8(1, 0);
+    buf.writeUInt8(protoCode, 1);
+    buf.writeUInt8(bugCode, 2);
+    buf.writeUInt8(nodes, 3);
+    buf.writeUInt32LE(drawRange(1, maxEvents), 4);
+    buf.writeUInt32LE(drawRange(1_000, 60_000_000), 8);
+    buf.writeUInt32LE(latMin, 12);
+    buf.writeUInt32LE(latMax, 16);
+    buf.writeUInt32LE(drawPpm(1_000_000), 20);
+    buf.writeUInt32LE(drawPpm(1_000_000), 24);
+    buf.writeUInt32LE(drawPpm(1_000_000), 28);
+    buf.writeUInt32LE(drawRange(1, 60_000_000), 32);
+    buf.writeUInt32LE(drawPpm(1_000_000), 36);
+    buf.writeUInt32LE(drawPpm(1_000_000), 40);
+    buf.writeUInt32LE(drawPpm(1_000_000), 44);
+    buf.writeUInt32LE(drawRange(1, 60_000_000), 48);
+    buf.writeUInt32LE(drawPpm(100_000), 52);
+    buf.writeUInt32LE(drawPpm(1_000_000), 56);
+    buf.writeUInt32LE(drawRange(1, 60_000_000), 60);
+    buf.writeUInt32LE(drawPpm(1_000_000), 64);
+    buf.writeUInt32LE(drawPpm(1_000_000), 68);
+    buf.writeUInt32LE(protocol === 'raft' ? 0 : drawPpm(1_000_000), 72);
+    buf.writeUInt32LE(clientInterval, 76);
+
+    validateConfigBytes(buf);
+    const seed = next().toString();
+    runs.push({
+      profile: 'random',
+      protocol,
+      nodes,
+      bug,
+      seed,
+      configB64: buf.toString('base64url'),
+    });
+  }
+
+  return runs;
+}
 
 function buildWasmEnv() {
   const env = { ...process.env };
@@ -92,7 +240,8 @@ export async function createWasmRunner(wasmBytes) {
 
   return {
     run(row) {
-      const cfgBytes = Buffer.from(encodeSharedConfig(row), 'base64url');
+      const cfgB64 = row.configB64 ?? encodeSharedConfig(row);
+      const cfgBytes = Buffer.from(cfgB64, 'base64url');
       if (cfgBytes.length !== 80) {
         throw new Error(`wasm runner expected 80-byte config, got ${cfgBytes.length}`);
       }
@@ -340,7 +489,7 @@ export async function runEngineLog(engine, row, { specBin, nativeBin, wasmRunner
     }
     return wasmRunner.run(row);
   }
-  const configB64 = encodeSharedConfig(row);
+  const configB64 = row.configB64 ?? encodeSharedConfig(row);
   const safeKey = `${row.profile}_${row.protocol}_${row.nodes}_${row.bug}_${row.seed}`;
   const outFile = path.join(tmpDir, `${engine}_${safeKey}.log`);
 
@@ -449,11 +598,14 @@ export async function compareRuns(
         const diff = diffLogs(baseLog, otherLog);
         if (!diff.equal) {
           runFailed = true;
+          const extra = row.configB64
+            ? `\n  seeds.tsv: ${row.profile}\t${row.protocol}\t${row.nodes}\t${row.bug}\t${row.seed}\n  reproduce: bloodline replay --chaos ${row.configB64} --seed ${row.seed}`
+            : '';
           failures.push({
             key,
             kind: 'divergence',
             diff,
-            message: formatDivergenceReport(key, diff, { nameA: baseEngine, nameB: otherEngine }),
+            message: formatDivergenceReport(key, diff, { nameA: baseEngine, nameB: otherEngine }) + extra,
           });
         }
       }
@@ -500,6 +652,9 @@ export function parseCliArgs(argv) {
   const opts = {
     engines: ['lean', 'native'],
     set: 'shared',
+    random: null,
+    seed: null,
+    maxEvents: DEFAULT_RANDOM_MAX_EVENTS,
     protocol: null,
     update: false,
     jobs: Math.max(1, Math.min(8, os.cpus().length)),
@@ -528,6 +683,24 @@ export function parseCliArgs(argv) {
         throw new Error(`unsupported seed set '${val}' (expected: shared)`);
       }
       opts.set = val;
+    } else if (arg === '--random') {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error('--random requires a positive integer');
+      }
+      opts.random = n;
+    } else if (arg === '--seed') {
+      const raw = argv[++i] ?? '';
+      if (!/^(0|[1-9][0-9]*)$/.test(raw) || BigInt(raw) > U64_MASK) {
+        throw new Error(`invalid --seed '${raw}' (expected unsigned 64-bit integer)`);
+      }
+      opts.seed = raw;
+    } else if (arg === '--max-events') {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 1 || n > 10_000_000) {
+        throw new Error('--max-events requires an integer in 1..10000000');
+      }
+      opts.maxEvents = n;
     } else if (arg === '--protocol') {
       const val = argv[++i] ?? '';
       if (!SUPPORTED_PROTOCOLS.has(val)) {
@@ -588,14 +761,29 @@ async function main() {
     return;
   }
 
-  const goldenRows = fs.existsSync(goldenPath)
-    ? parseGoldenTsv(fs.readFileSync(goldenPath, 'utf8'))
-    : [];
-  const goldenMap = new Map(goldenRows.map((r) => [runKey(r), r]));
+  let runs;
+  let goldenMap = null;
+  let modeLabel = `protocol=${opts.protocol ?? 'all'}`;
 
-  const runs = opts.protocol
-    ? allSeeds.filter((r) => r.protocol === opts.protocol)
-    : allSeeds;
+  if (opts.random !== null) {
+    const proto = opts.protocol ?? 'echo';
+    const genSeed = opts.seed ?? String((BigInt(Date.now()) << 16n) ^ BigInt(process.pid));
+    console.log(`random differential testing: count=${opts.random} seed=${genSeed} protocol=${proto} max_events<=${opts.maxEvents}`);
+    runs = generateRandomRuns(opts.random, genSeed, {
+      protocol: proto,
+      maxEvents: opts.maxEvents,
+    });
+    modeLabel = `random=${opts.random}, seed=${genSeed}, protocol=${proto}`;
+  } else {
+    const goldenRows = fs.existsSync(goldenPath)
+      ? parseGoldenTsv(fs.readFileSync(goldenPath, 'utf8'))
+      : [];
+    goldenMap = new Map(goldenRows.map((r) => [runKey(r), r]));
+
+    runs = opts.protocol
+      ? allSeeds.filter((r) => r.protocol === opts.protocol)
+      : allSeeds;
+  }
 
   if (runs.length === 0) {
     console.error(`error: no runs selected (protocol=${opts.protocol ?? 'all'})`);
@@ -655,7 +843,7 @@ async function main() {
     }
 
     console.log(
-      `ok: ${summary.passed}/${summary.total} run(s) matched byte for byte (${opts.engines.join(', ')}, protocol=${opts.protocol ?? 'all'}) in ${elapsedMs}ms`,
+      `ok: ${summary.passed}/${summary.total} run(s) matched byte for byte (${opts.engines.join(', ')}, ${modeLabel}) in ${elapsedMs}ms`,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
