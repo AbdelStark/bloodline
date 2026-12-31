@@ -226,6 +226,8 @@ jobs:
         if: needs.verify-tag.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot read the repository from git.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-tag.outputs.tag }}
           PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
         run: |

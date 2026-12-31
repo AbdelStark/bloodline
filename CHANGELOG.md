@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - README section on adding the library to a package with `blood pkg add`. The command needs `--name bloodline`, because Blood 0.0.28 cannot take the name from the directory `core`.
 
+### Fixed
+
+- The release job names the repository when it creates the GitHub release. For v0.1.0 that step failed after the files were built and attested.
+
 ## [0.1.0] - 2026-12-31
 
 ### Changed
