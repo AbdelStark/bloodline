@@ -71,7 +71,7 @@ Rollback breaks the promise of fsync. It exists for the VeinState harness, where
 
 ### Lean model and theorems
 
-The Lean definitions follow the same structure, with the fate of each fragment supplied by a function so that the theorems quantify over every fault schedule. The three statements below are proved in [`docs/spec/evidence/DiskAndVein.lean`](../spec/evidence/DiskAndVein.lean), using only the standard axioms.
+The Lean definitions follow the same structure, with the fate of each fragment supplied by a function so that the theorems quantify over every fault schedule. The three statements below are proved in [`spec/Bloodline/Proofs/Disk.lean`](../../spec/Bloodline/Proofs/Disk.lean), using only the standard axioms.
 
 ```lean
 structure Fragment where

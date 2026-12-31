@@ -97,7 +97,7 @@ Boot records are ignored when deciding whether a file has records. "No records" 
 
 ### Theorem
 
-Proved in [`docs/spec/evidence/DiskAndVein.lean`](../spec/evidence/DiskAndVein.lean):
+Proved in [`spec/Bloodline/Proofs/Vein.lean`](../../spec/Bloodline/Proofs/Vein.lean):
 
 ```lean
 inductive Mode | stateful (next : Nat) | stateless
@@ -158,7 +158,7 @@ The Lean model lands in M1 and the reference layer in M4. The `sanguine` layer i
 
 ## Open Questions
 
-- **OQ-3: sanguine availability.** Does `sanguine` accept `bloodline.Disk` as the storage service under `VeinState`? Owner: AbdelStark, who maintains both projects. Resolution: when `sanguine` tags its first release with `VeinState`, and before v0.1.0 of this project. If there is no release by then, v0.1.0 ships with the reference layer and says so in the release notes.
+- **OQ-3 (Carried over to #65): sanguine availability.** Does `sanguine` accept `bloodline.Disk` as the storage service under `VeinState`? Owner: AbdelStark, who maintains both projects. Resolution: carried over past v0.1.0 until `sanguine` tags its first Blood 0.0.28 release with `VeinState`. v0.1.0 ships with `ReferenceVein` and states this in the release notes.
 
 ## References
 
