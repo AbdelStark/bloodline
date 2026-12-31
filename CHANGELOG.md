@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- README section on adding the library to a package with `blood pkg add`. The command needs `--name bloodline`, because Blood 0.0.28 cannot take the name from the directory `core`.
+
 ### Fixed
 
 - The release publish job checks out the tagged commit before `gh release create --generate-notes`. Without that checkout the job failed because `gh` had no git repository.

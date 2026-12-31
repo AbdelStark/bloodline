@@ -79,7 +79,7 @@ A nightly failure opens an issue with the failing command.
 
 Milestones M1 to M5 are tagged as pre-releases, `v0.1.0-m1` to `v0.1.0-m5`. `v0.1.0` follows M5.
 
-Users depend on the library by Git tag, as Blood has no central registry: `blood pkg add github:AbdelStark/bloodline@v0.1.0 --path core`.
+Users depend on the library by Git tag, as Blood has no central registry: `blood pkg add github:AbdelStark/bloodline@v0.1.0 --path core --name bloodline`. The name is required, because Blood cannot take it from the directory `core`.
 
 ### Failure modes
 
