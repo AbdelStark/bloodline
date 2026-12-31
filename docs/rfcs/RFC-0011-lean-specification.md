@@ -107,17 +107,28 @@ theorem election_safety (h : Reachable c) (i j : NodeId)
 theorem log_matching (h : Reachable c) (i j : NodeId) (k : Nat)
     (ht : termAt (c.nodes i).log k = some t) (hu : termAt (c.nodes j).log k = some t) :
     (c.nodes i).log.take k = (c.nodes j).log.take k
+
+/-- RAFT-3: leader completeness. -/
+theorem leader_completeness (hn : n.toNat ≤ 8) (h : Reachable n .none c)
+    (i lid : NodeId) (k : Nat) (e : LogEntry)
+    (hk : 1 ≤ k) (hcomm : k ≤ (c.nodes i).commit.toNat)
+    (hent : logEntryAt (c.nodes i).log k = some e)
+    (hlid : (c.nodes lid).role = .leader)
+    (hterm : (c.nodes i).term ≤ (c.nodes lid).term) :
+    logEntryAt (c.nodes lid).log k = some e
 ```
 
 `ReflTransGen` is defined locally, since it is a Mathlib name and there is no Mathlib dependency.
 
 RAFT-1 as stated covers simultaneous leaders. The stronger form, that no two nodes are ever elected in one term over a whole run, needs a history variable recording elections. That form is `election_safety_history`, and it is what the `TwoLeaders` monitor checks. Both are required for M1.
 
-**RAFT-3**, leader completeness, is not required by the PRD. It is the property behind `CommittedEntryLost`, and it is scheduled as stretch work outside the M1 gate.
+**RAFT-3** (`leader_completeness`) is proved in `spec/Bloodline/Proofs/Raft/LeaderCompleteness.lean` and audited in `spec/Bloodline/Audit.lean`. It is the property behind `CommittedEntryLost`: once any node commits entry `e` at 1-based index `k` in term `t`, every leader in term `t` or higher holds `e` at index `k`.
 
 Proof outline for RAFT-1. Define `votes c t v` as the candidate that node `v` voted for in term `t`, read from the set of granted `VoteReply` messages and self-votes. Invariants: (a) a node's stable term never decreases; (b) for each `v` and `t`, at most one candidate has a vote; (c) a leader of term `t` has votes from a majority. Two majorities intersect, which gives the result. Intersection of majorities is proved by counting over `List.range n`.
 
 Proof outline for RAFT-2. Follows from RAFT-1 history form, plus: leaders only append; each `AppendEntries` in `sent` is a slice of its leader's log at the time of sending; acceptance requires the previous entry to match.
+
+Proof outline for RAFT-3. Follows from RAFT-1, RAFT-2, and strong induction on leader terms. A committed entry at `k` is backed by a majority of replicas holding an entry `e_c` of term `t_c` at `k_c ≥ k`. Any leader elected in a later term `t > t_c` holds a majority of up-to-date votes; majority intersection yields a voter `v` that replicated `e_c` in term `t_c`, so either `v` still held `e_c` when voting (and the up-to-date check forces the candidate log to contain `e_c`) or `v` was overwritten by an intermediate leader `t'' ∈ (t_c, t)` that already held `e_c` by the induction hypothesis.
 
 ### What the proofs assume
 

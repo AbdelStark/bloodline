@@ -34,7 +34,7 @@ theorem logAt_eq_logEntryAt (log : List LogEntry) (idx : UInt64) :
           · rw [UInt64.le_iff_toNat_le]; change 1 ≤ idx.toNat; omega
         simp [hne, hsub]
 
-private theorem logEntryAt_take_of_le {L : List LogEntry} {m k : Nat} (hk : k ≤ m) :
+theorem logEntryAt_take_of_le {L : List LogEntry} {m k : Nat} (hk : k ≤ m) :
     logEntryAt (L.take m) k = logEntryAt L k := by
   cases k with
   | zero => rfl
@@ -42,7 +42,7 @@ private theorem logEntryAt_take_of_le {L : List LogEntry} {m k : Nat} (hk : k �
       simp only [logEntryAt]
       exact List.getElem?_take_of_lt (by omega)
 
-private theorem getElem?_some_lt {α : Type} {l : List α} {k : Nat} {x : α}
+theorem getElem?_some_lt {α : Type} {l : List α} {k : Nat} {x : α}
     (h : l[k]? = some x) : k < l.length := by
   cases Nat.lt_or_ge k l.length with
   | inl hlt => exact hlt
@@ -60,7 +60,7 @@ private theorem logEntryAt_take_of_gt {L : List LogEntry} {m k : Nat} (hk : m < 
       simp only [logEntryAt]
       exact List.getElem?_eq_none (by simp; omega)
 
-private theorem logEntryAt_some_le_length {L : List LogEntry} {k : Nat} {e : LogEntry}
+theorem logEntryAt_some_le_length {L : List LogEntry} {k : Nat} {e : LogEntry}
     (h : logEntryAt L k = some e) : 1 ≤ k ∧ k ≤ L.length := by
   cases k with
   | zero => simp [logEntryAt] at h
@@ -69,7 +69,7 @@ private theorem logEntryAt_some_le_length {L : List LogEntry} {k : Nat} {e : Log
       have hlt : j < L.length := getElem?_some_lt h
       omega
 
-private theorem logEntryAt_append_singleton_lt {L : List LogEntry} {e : LogEntry} {k : Nat}
+theorem logEntryAt_append_singleton_lt {L : List LogEntry} {e : LogEntry} {k : Nat}
     (hk : k ≤ L.length) :
     logEntryAt (L ++ [e]) k = logEntryAt L k := by
   cases k with
@@ -78,7 +78,7 @@ private theorem logEntryAt_append_singleton_lt {L : List LogEntry} {e : LogEntry
       simp only [logEntryAt]
       exact List.getElem?_append_left (by omega)
 
-private theorem logEntryAt_append_singleton_eq {L : List LogEntry} {e : LogEntry} :
+theorem logEntryAt_append_singleton_eq {L : List LogEntry} {e : LogEntry} :
     logEntryAt (L ++ [e]) (L.length + 1) = some e := by
   simp [logEntryAt]
 
@@ -123,7 +123,7 @@ private theorem mem_of_logEntryAt_eq_some {L : List LogEntry} {k : Nat} {e : Log
 -- `applyCommitted` and `applyWalRecords` log helpers
 -- ============================================================================
 
-private theorem applyCommitted_log (s : NodeState) (isLeader : Bool) :
+theorem applyCommitted_log (s : NodeState) (isLeader : Bool) :
     (applyCommitted s isLeader).1.log = s.log := by
   unfold applyCommitted
   suffices ∀ (st : NodeState) (obs : List Observation) (fuel : Nat),
@@ -145,7 +145,7 @@ private theorem applyWalRecords_append_list (p : Persistent) (a b : List WalReco
     applyWalRecords p (a ++ b) = applyWalRecords (applyWalRecords p a) b := by
   simp [applyWalRecords, List.foldl_append]
 
-private theorem applyWalRecords_hardState_only (p : Persistent) (recs : List WalRecord)
+theorem applyWalRecords_hardState_only (p : Persistent) (recs : List WalRecord)
     (h : ∀ r ∈ recs, ∃ t vf, r = .hardState t vf) :
     (applyWalRecords p recs).log = p.log := by
   induction recs generalizing p with
@@ -208,7 +208,7 @@ private theorem mergeEntries_conflict_foldl (mkObs : UInt64 → LogEntry → Obs
 
 /-- Combined correctness of `mergeEntries` for both full replay and torn prefixes,
     and proving the resulting log is either `log` itself or `L_src.take (prevIndex.toNat + incoming.length)`. -/
-private theorem mergeEntries_spec
+theorem mergeEntries_spec
     (blessed : List LogEntry → Prop)
     (hmatch : ∀ L₁ L₂, blessed L₁ → blessed L₂ →
       ∀ k e₁ e₂, logEntryAt L₁ k = some e₁ → logEntryAt L₂ k = some e₂ →
@@ -458,7 +458,7 @@ private theorem mergeEntries_spec
 -- ============================================================================
 
 /-- Classification of how `handleOut` modifies `log` and `walOps` for any non-boot input. -/
-private theorem handleOut_log_effect (cfg : Params) (s : NodeState) (now : UInt64)
+theorem handleOut_log_effect (cfg : Params) (s : NodeState) (now : UInt64)
     (rand : Nat → Nat) (inp : Input)
     (hnb : ∀ recs, inp ≠ .boot recs) :
     let out := handleOut cfg s now rand inp
@@ -681,7 +681,7 @@ private theorem buildAppendEntries_spec (st : NodeState) (now : UInt64) (p : Nod
 
 /-- Every `AppendEntries` in `(handleOut cfg s now rand inp).sends` comes from `buildAppendEntries`
     on `out.state` (whose log is `out.state.log` and term is `out.state.term`). -/
-private theorem handleOut_send_appendEntries (cfg : Params) (s : NodeState) (now : UInt64)
+theorem handleOut_send_appendEntries (cfg : Params) (s : NodeState) (now : UInt64)
     (rand : Nat → Nat) (inp : Input)
     (dst : NodeId) (t : UInt32) (prevIdx : UInt64) (prevTerm : UInt32)
     (lc sa : UInt64) (entries : List LogEntry)
@@ -846,7 +846,7 @@ def LogInv (_n : UInt8) (c : Cluster) : Prop :=
     -- (8) Entries at index ≥ `maxLogEntries` have `j - maxLogEntries ≤ e.term.toNat` (bounds log length < 2^63)
     ∧ (∀ L j e, blessed L → L[j]? = some e → maxLogEntries ≤ j → j - maxLogEntries ≤ e.term.toNat)
 
-private theorem blessed_length_lt {blessed : List LogEntry → Prop}
+theorem blessed_length_lt {blessed : List LogEntry → Prop}
     (hlen : ∀ L j e, blessed L → L[j]? = some e → maxLogEntries ≤ j → j - maxLogEntries ≤ e.term.toNat)
     {L : List LogEntry} (hL : blessed L) : L.length ≤ maxLogEntries + 2 ^ 32 := by
   by_cases h : L.length ≤ maxLogEntries

@@ -6,13 +6,13 @@ A theorem is always about the Lean model. Never read or claim that the Blood eng
 
 ## What is proved about the model
 
-The `spec` CI job builds the Lean package and runs `conformance/audit-lean.mjs` over `spec/Bloodline/Audit.lean`. All 22 audited theorems must use only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`) with zero `sorry`, `admit`, `native_decide`, or custom axioms:
+The `spec` CI job builds the Lean package and runs `conformance/audit-lean.mjs` over `spec/Bloodline/Audit.lean`. All 23 audited theorems must use only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`) with zero `sorry`, `admit`, `native_decide`, or custom axioms:
 
 | Area | Theorems | Property proved about the model |
 |---|---|---|
 | Disk | `crash_preserves_synced`, `crash_after_fsync`, `crash_byte_origin` (and keyed variants) | A crash never alters bytes covered by no unsynced write (`DISK-1..3`) |
 | Vein | `recover_no_reuse`, `vein_issued_strictly_increasing`, `vein_no_reuse`, `both_rolled_back_reuses` | Vein never reuses an index through crashes or single-copy rollback, and fails when both copies roll back (`VEIN-1..2`) |
-| Raft | `election_safety`, `election_safety_history`, `log_matching`, `majority_intersection`, `voteAmnesia_yields_two_leaders` | Correct Raft (up to 8 nodes) elects at most one leader per term and preserves log matching; `VoteAmnesia` has a proven two-leader counterexample (`RAFT-1..2`) |
+| Raft | `election_safety`, `election_safety_history`, `log_matching`, `leader_completeness`, `majority_intersection`, `voteAmnesia_yields_two_leaders` | Correct Raft (up to 8 nodes) elects at most one leader per term, preserves log matching, and preserves committed entries on every leader of the same or a higher term; `VoteAmnesia` has a proven two-leader counterexample (`RAFT-1..3`) |
 | Codec and RNG | `Config.decode_encode`, `Random.below_lt` | Config round-trip injectivity and bounded RNG draws |
 
 ## What is assumed

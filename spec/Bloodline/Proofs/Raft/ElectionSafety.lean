@@ -48,12 +48,12 @@ private theorem bitSet_eq_testBit (mask : UInt8) (b : Nat) (hb : b < 8) :
         simp only [bne, h, hbeq]
   rw [hne, hand]
 
-private theorem bitSet_zero (b : Nat) (hb : b < 8) :
+theorem bitSet_zero (b : Nat) (hb : b < 8) :
     bitSet 0 b.toUInt8 = false := by
   rw [bitSet_eq_testBit 0 b hb]
   simp
 
-private theorem bitSet_setBit8 (mask : UInt8) (v : NodeId) (hv : v.toNat < 8)
+theorem bitSet_setBit8 (mask : UInt8) (v : NodeId) (hv : v.toNat < 8)
     (b : Nat) (hb : b < 8) :
     bitSet (setBit8 mask v) b.toUInt8 = true ↔
       bitSet mask b.toUInt8 = true ∨ b = v.toNat := by
@@ -126,7 +126,7 @@ private theorem range_split_le (n m : Nat) (h : n ≤ m) :
         List.map_singleton, List.append_assoc]
       simp [Nat.add_comm]
 
-private theorem popcount8_eq_range_n (n : UInt8) (hn : n.toNat ≤ 8) (mask : UInt8)
+theorem popcount8_eq_range_n (n : UInt8) (hn : n.toNat ≤ 8) (mask : UInt8)
     (hbound : ∀ b : Nat, b < 8 → bitSet mask b.toUInt8 = true → b < n.toNat) :
     popcount8 mask = ((List.range n.toNat).filter (fun b => bitSet mask b.toUInt8)).length := by
   rw [popcount8_eq_filter_length, range_split_le n.toNat 8 hn, List.filter_append, List.length_append]
@@ -312,7 +312,7 @@ private theorem not_mem_ite_buildAppendEntries {p : Prop} [Decidable p]
 
 /-- Whenever `handleOut` emits `(cand, .voteReply t true)` in `sends`, the output state has
     `term = t` and `votedFor = some cand`. -/
-private theorem handleOut_send_voteReply_true (cfg : Params) (s : NodeState) (now : UInt64)
+theorem handleOut_send_voteReply_true (cfg : Params) (s : NodeState) (now : UInt64)
     (rand : Nat → Nat) (inp : Input) (cand : NodeId) (t : UInt32)
     (hmem : (cand, Message.voteReply t true) ∈ (handleOut cfg s now rand inp).sends) :
     (handleOut cfg s now rand inp).state.term = t
