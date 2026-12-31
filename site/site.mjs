@@ -98,7 +98,7 @@ export default {
   description: summary,
   ground: 'ink',
   warning: ['Pre-alpha.', 'A development and testing tool. Do not use it in production clusters, and do not use its reference protocols to protect real data or keys.'],
-  status: 'pre-alpha, v0.1 in development',
+  status: 'pre-alpha, v0.1.0',
   nav: [['Play', 'play/index.html'], ['Docs', 'docs/index.html'], ['Benchmarks', 'benchmarks/index.html'], ['Status', 'docs/status.html']],
   copy: [['site/emit/out', 'recordings'], ['bench/baseline.json', 'data/baseline.json'], ['site/play', 'play']],
   modules: ['play/engine/v1/bloodline.wasm'],

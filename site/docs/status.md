@@ -1,8 +1,8 @@
 # Status
 
-As of 2026-12-30. If this page and the [issues](https://github.com/AbdelStark/bloodline/issues) differ, the issues are right.
+As of 2026-12-31. If this page and the [issues](https://github.com/AbdelStark/bloodline/issues) differ, the issues are right.
 
-There is no release, and nothing is stable before version 1.0.
+v0.1.0 is released. Nothing is stable before version 1.0.
 
 ## Works today
 
@@ -15,15 +15,18 @@ There is no release, and nothing is stable before version 1.0.
 | Comparison of the engines | All 256 shared runs match byte for byte across Lean 4, Blood native, and Blood WebAssembly |
 | Trace shrinker | Four-phase fault shrinker reducing planted Raft failures to minimal reproducers |
 | Benchmarks | Native and WebAssembly throughput, memory, shrink times, and module size in `bench/baseline.json` |
-| Proofs | The disk, Vein, at most one Raft leader for each term, and log matching in Raft |
+| Proofs | The disk, Vein, at most one Raft leader for each term, log matching, and leader completeness in Raft |
+| Visualizer | Interactive `/play/` page for any seed, with share links |
+| Site charts | Benchmark charts and Lean proof status on `/benchmarks/` |
+| Guides | Getting started, writing a protocol, faults, shrinking, Lean, and external libraries |
 | Gates | Purity, axioms, workflow rules, documentation links, and the separation of model and implementation |
 
-## Specified, not built
+## Carried over
 
-| Part | Design |
+| Part | State |
 |---|---|
-| The interactive browser visualizer for any seed, with share links | [RFC-0014](../../docs/rfcs/RFC-0014-wasm-module-and-visualizer.md) |
-| Interactive benchmark history charts on the site | [RFC-0015](../../docs/rfcs/RFC-0015-benchmarks.md) |
+| `sanguine` behind the Vein interface | [#65](https://github.com/AbdelStark/bloodline/issues/65), waiting for a tagged Blood 0.0.28 `VeinState` release |
+| Lean proofs of WAL-1 to WAL-3 | Scheduled for v0.2 |
 
 The [implementation tracker](../../docs/roadmap/IMPLEMENTATION.md) lists the work items.
 

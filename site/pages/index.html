@@ -75,12 +75,14 @@
 <li>The simulator in Blood with <code>echo</code>, <code>raft</code>, and <code>vein</code>, plus a freestanding WebAssembly build</li>
 <li>{{golden_run_count}} shared runs matching Lean 4, Blood native, and Blood WebAssembly byte for byte</li>
 <li>A four-phase trace shrinker that reduces planted Raft failures in {{bench_shrink_vote_ms}} to {{bench_shrink_fsync_ms}} ms</li>
-<li>{{proof_theorem_count}} audited theorems in the Lean model for the disk, Vein, Raft election safety, and Raft log matching</li>
+<li>{{proof_theorem_count}} audited theorems in the Lean model for the disk, Vein, and Raft</li>
+<li>Interactive visualizer on <a href="play/index.html">/play/</a> for any seed, with shareable URLs</li>
+<li>Benchmark charts and proof status on <a href="benchmarks/index.html">/benchmarks/</a></li>
+<li>Guides for running a protocol, finding a failure, and reading the Lean model</li>
 </ul></div>
 <div><h3>Comes next</h3><ul>
-<li>Interactive WebAssembly visualizer on <a href="play/index.html">/play/</a> for any seed with shareable URLs</li>
-<li>Interactive benchmark charts and history on <a href="benchmarks/index.html">/benchmarks/</a></li>
-<li>Protocol author guide and v0.1.0 release</li>
+<li>Connecting <code>sanguine</code> behind the Vein interface, after a tagged Blood 0.0.28 <code>VeinState</code> release</li>
+<li>Lean proofs of the write-ahead log properties, scheduled for v0.2</li>
 </ul></div>
 </div>
 <p><a class="button main" href="docs/start.html">Run the model yourself</a> <a class="button" href="play/index.html">Open play</a> <a class="button" href="benchmarks/index.html">Benchmarks</a> <a class="button" href="docs/status.html">Full status</a></p>

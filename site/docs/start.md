@@ -1,6 +1,6 @@
 # Run it
 
-There is no release yet. From a clone, you can run the simulator with the `echo` protocol, and all three protocols in the Lean model.
+v0.1.0 is the current version. From a clone, you can run the simulator with the `echo` protocol, and all three protocols in the Lean model.
 
 ## Run the simulator
 
