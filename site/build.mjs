@@ -47,6 +47,9 @@ export function buildSite({ root = defaultRoot, dist = join(root, 'site-dist'), 
   const toolchainMatch = read('workspace.blood').match(/toolchain:\s*"([^"]+)"/)
   if (!toolchainMatch) fail('workspace.blood does not declare a toolchain')
   const toolchain = toolchainMatch[1]
+  const versionMatch = read('core/package.blood').match(/version:\s*"([^"]+)"/)
+  if (!versionMatch) fail('core/package.blood does not declare a version')
+  const version = versionMatch[1]
   const family = [
     ['sanguine', 'post-quantum cryptography'], ['bloodline', 'deterministic simulation'],
     ['bloodtorch', 'tensors and inference'], ['hemoterm', 'terminal interface'], ['hematome', 'WebAssembly sandbox'],
@@ -188,7 +191,7 @@ ${scripts.map((f) => `<script type="module" src="${f.startsWith('./') ? f : `${u
   function footer(up) {
     return `<footer class="foot">
 <dl class="specimen">
-<div><dt>Specimen</dt><dd>${site.name}, unreleased</dd></div>
+<div><dt>Specimen</dt><dd>${site.name} ${version}</dd></div>
 <div><dt>Drawn</dt><dd><a href="${repo}/commit/${commit}">${commit.slice(0, 7)}</a> ${drawn}</dd></div>
 <div><dt>Toolchain</dt><dd>blood ${toolchain}</dd></div>
 <div><dt>Status</dt><dd>${site.status}</dd></div>

@@ -182,3 +182,49 @@ test('benchmark parser and build reject documents with wrong schema version', ()
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+const STALE_RELEASE_COPY = [
+  'unreleased',
+  'v0.1 in development',
+  'There is no release',
+  'Specified, not built',
+  'Protocol author guide and v0.1.0 release',
+]
+
+function staleReleaseHits(text) {
+  return STALE_RELEASE_COPY.filter((phrase) => text.includes(phrase))
+}
+
+test('built site names v0.1.0 and does not keep unreleased status copy', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bloodline-site-release-copy-'))
+  try {
+    buildSite({ root, dist: dir, quiet: true })
+    const indexHtml = readFileSync(join(dir, 'index.html'), 'utf8')
+    const statusHtml = readFileSync(join(dir, 'docs/status.html'), 'utf8')
+    const startHtml = readFileSync(join(dir, 'docs/start.html'), 'utf8')
+    const playHtml = readFileSync(join(dir, 'play/index.html'), 'utf8')
+
+    assert.deepEqual(staleReleaseHits(indexHtml), [])
+    assert.deepEqual(staleReleaseHits(statusHtml), [])
+    assert.deepEqual(staleReleaseHits(startHtml), [])
+    assert.deepEqual(staleReleaseHits(playHtml), [])
+
+    assert.ok(indexHtml.includes('bloodline 0.1.0'), 'index.html footer missing package version')
+    assert.ok(indexHtml.includes('pre-alpha, v0.1.0'), 'index.html missing v0.1.0 status')
+    assert.ok(indexHtml.includes('Interactive visualizer on'), 'index.html missing shipped visualizer')
+    assert.ok(statusHtml.includes('v0.1.0 is released'), 'status page missing release statement')
+    assert.ok(startHtml.includes('v0.1.0 is the current version'), 'start page missing current version')
+    assert.ok(indexHtml.includes('Do not use it in production clusters'), 'index.html missing non-production notice')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('stale release copy check detects planted unreleased strings', () => {
+  const planted = 'Specimen bloodline, unreleased. Status: pre-alpha, v0.1 in development. There is no release yet.'
+  assert.deepEqual(staleReleaseHits(planted), [
+    'unreleased',
+    'v0.1 in development',
+    'There is no release',
+  ])
+})
