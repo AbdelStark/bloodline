@@ -286,3 +286,49 @@ test('real ci.yml deploy job gates on all 8 required jobs, scopes write permissi
   assert.ok(buildPos > 0 && unitPos > buildPos && browserPos > unitPos && uploadPos > browserPos, 'site job steps out of order');
   assert.match(siteBlock, /path:\s*site-dist/);
 });
+
+const BENCH_TIMEOUT_MINUTES = 90;
+
+function benchJobTimeoutMinutes(ciText) {
+  const benchIdx = ciText.indexOf('\n  bench:\n');
+  assert.ok(benchIdx > 0, 'ci.yml must define a bench job');
+  const afterBench = ciText.slice(benchIdx + 1);
+  const nextJob = afterBench.search(/\n  [A-Za-z0-9_-]+:\n/);
+  const benchBlock = nextJob === -1 ? afterBench : afterBench.slice(0, nextJob);
+  const match = benchBlock.match(/^\s+timeout-minutes:\s*(\d+)\s*$/m);
+  assert.ok(match, 'bench job must declare timeout-minutes');
+  return Number(match[1]);
+}
+
+test('real ci.yml bench job timeout covers RFC-0015 native and wasm sample counts', () => {
+  const ciPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '.github/workflows/ci.yml');
+  const ci = fs.readFileSync(ciPath, 'utf8');
+  const timeout = benchJobTimeoutMinutes(ci);
+  assert.ok(
+    timeout >= BENCH_TIMEOUT_MINUTES,
+    `bench timeout-minutes is ${timeout}, need at least ${BENCH_TIMEOUT_MINUTES}`,
+  );
+});
+
+test('bench timeout check rejects the 30 minute cap that cancelled main CI', () => {
+  const stale = [
+    'jobs:',
+    '  bench:',
+    '    name: bench',
+    '    timeout-minutes: 30',
+    '    runs-on: ubuntu-24.04',
+    '  deploy:',
+    '    name: deploy',
+    '',
+  ].join('\n');
+  assert.throws(
+    () => {
+      const timeout = benchJobTimeoutMinutes(stale);
+      assert.ok(
+        timeout >= BENCH_TIMEOUT_MINUTES,
+        `bench timeout-minutes is ${timeout}, need at least ${BENCH_TIMEOUT_MINUTES}`,
+      );
+    },
+    /bench timeout-minutes is 30/,
+  );
+});
