@@ -248,7 +248,7 @@ def popcount8 (mask : UInt8) : Nat :=
 def setBit8 (mask : UInt8) (bit : UInt8) : UInt8 :=
   mask ||| ((1 : UInt8) <<< bit)
 
-private def isUpToDate (candLastTerm : UInt32) (candLastIdx : UInt64)
+def isUpToDate (candLastTerm : UInt32) (candLastIdx : UInt64)
     (myLastTerm : UInt32) (myLastIdx : UInt64) : Bool :=
   candLastTerm > myLastTerm || (candLastTerm == myLastTerm && candLastIdx ≥ myLastIdx)
 
@@ -313,7 +313,7 @@ def buildAppendEntries (s : NodeState) (now : UInt64) (p : NodeId) : Message :=
   .appendEntries s.term prevIndex prevTerm s.commit now entries
 
 /-- Compute highest index `> s.commit` replicated on a majority whose term equals `s.term` (Rule 7, Figure 8). -/
-private def computeNewCommit (cfg : Params) (s : NodeState) : UInt64 :=
+def computeNewCommit (cfg : Params) (s : NodeState) : UInt64 :=
   let lastIdx := lastLogIndex s.log
   let maj := majority cfg.nodes
   let countReplicas (idx : UInt64) : Nat :=
