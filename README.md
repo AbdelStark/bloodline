@@ -76,6 +76,14 @@ blood run --release bloodline_cli.main -- run --protocol echo --seeds 0:1000 --p
 
 They come to 20,000,000 events, with about 1.2 million dropped messages, 2.1 million reordered ones and 59,305 crashes. A run that violates a monitor prints the seed that replays it.
 
+### Use it as a library
+
+To test a protocol of your own, add the library to your package:
+
+```sh
+blood pkg add github:AbdelStark/bloodline@v0.1.0 --path core --name bloodline
+```
+
 ## Status
 
 v0.1.0 is feature complete across all five milestones (`M0` to `M5`).
