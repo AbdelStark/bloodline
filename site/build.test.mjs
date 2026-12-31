@@ -228,3 +228,38 @@ test('stale release copy check detects planted unreleased strings', () => {
     'There is no release',
   ])
 })
+
+const SITE_COPY_CHANGELOG =
+  'The site status copy names v0.1.0. The landing page, footer, status page, and start page no longer describe the project as unreleased or list the visualizer, benchmark charts, and guides as future work.'
+
+function changelogSection(text, heading) {
+  const start = text.indexOf(`## [${heading}]`)
+  if (start < 0) return ''
+  const rest = text.slice(start)
+  const next = rest.search(/\n## \[/)
+  return next < 0 ? rest : rest.slice(0, next)
+}
+
+test('changelog records the v0.1.0 site-copy change under 0.1.0', () => {
+  const text = readFileSync(join(root, 'CHANGELOG.md'), 'utf8')
+  const unreleased = changelogSection(text, 'Unreleased')
+  const released = changelogSection(text, '0.1.0')
+  assert.equal(unreleased.includes(SITE_COPY_CHANGELOG), false)
+  assert.equal(released.includes(SITE_COPY_CHANGELOG), true)
+  assert.match(text, /^## \[0\.1\.0\] - 2026-12-31$/m)
+})
+
+test('changelog check detects a site-copy entry left under Unreleased', () => {
+  const planted = [
+    '## [Unreleased]',
+    '',
+    '### Changed',
+    '',
+    `- ${SITE_COPY_CHANGELOG}`,
+    '',
+    '## [0.1.0] - 2026-12-31',
+    '',
+  ].join('\n')
+  assert.equal(changelogSection(planted, 'Unreleased').includes(SITE_COPY_CHANGELOG), true)
+  assert.equal(changelogSection(planted, '0.1.0').includes(SITE_COPY_CHANGELOG), false)
+})
