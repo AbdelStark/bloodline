@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Changed
 
 - The site status copy names v0.1.0. The landing page, footer, status page, and start page no longer describe the project as unreleased or list the visualizer, benchmark charts, and guides as future work.
-
-## [0.1.0] - 2026-12-31
 
 ### Added
 
