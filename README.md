@@ -84,6 +84,8 @@ To test a protocol of your own, add the library to your package:
 blood pkg add github:AbdelStark/bloodline@v0.1.0 --path core --name bloodline
 ```
 
+`--name bloodline` is required. The package is in the directory `core`, and Blood does not infer its name.
+
 ## Status
 
 v0.1.0 is feature complete across all five milestones (`M0` to `M5`).

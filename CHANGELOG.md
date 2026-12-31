@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- README section on adding the library to a package with `blood pkg add`. The command needs `--name bloodline`, because Blood 0.0.28 does not infer the name of a package in a subdirectory.
+
 ## [0.1.0] - 2026-12-31
 
 ### Changed
