@@ -1,6 +1,0 @@
-Package {
-    name: "spike"
-    caps: [.Stdio]
-    test_caps: [.Stdio]
-    ffi: Ffi { symbols: ["bl_run"] }
-}

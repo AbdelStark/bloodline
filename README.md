@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/AbdelStark/bloodline/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/AbdelStark/bloodline/ci.yml?branch=main&label=CI&style=for-the-badge&labelColor=090909" alt="CI status of main"></a>
-  <a href="#status"><img src="https://img.shields.io/badge/status-pre--alpha-C20F25?style=for-the-badge&labelColor=090909" alt="Status: pre-alpha"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/version-0.1.0-C20F25?style=for-the-badge&labelColor=090909" alt="Version: 0.1.0"></a>
   <a href="https://github.com/anomalyco/blood/releases"><img src="https://img.shields.io/badge/Blood-0.0.28-1F6E96?style=for-the-badge&labelColor=090909" alt="Blood 0.0.28"></a>
   <a href="spec/"><img src="https://img.shields.io/badge/Lean-4.37.1-1F6E96?style=for-the-badge&labelColor=090909" alt="Lean 4.37.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-1F6E96?style=for-the-badge&labelColor=090909" alt="Licence: MIT"></a>
@@ -31,7 +31,7 @@
 The worst bugs in distributed systems need an early reply, two crashes and an election, in that order, on a Tuesday. Then they are gone. bloodline runs a whole cluster inside one process and takes the clock, the network, the disk and the randomness from a single seed. It loses messages, splits the network and cuts the power, and seed 7 does it the same way every time.
 
 > [!WARNING]
-> bloodline is pre-alpha. It is a development and testing tool: do not run it in production clusters, and do not use its reference protocols (`raft`, `vein`, `echo`) to protect real data or keys. See [docs/spec/06-security.md](docs/spec/06-security.md).
+> bloodline v0.1.0 is a development, testing and teaching tool. Do not run it in production clusters, and do not use its reference protocols (`raft`, `vein`, `echo`) to protect real data or keys. See [docs/spec/06-security.md](docs/spec/06-security.md).
 
 ## Quick start
 
@@ -78,21 +78,21 @@ They come to 20,000,000 events, with about 1.2 million dropped messages, 2.1 mil
 
 ## Status
 
-The simulator is real. The interesting protocols are still on their way from the model to the code.
+v0.1.0 is feature complete across all five milestones (`M0` to `M5`).
 
 | Part | Lean model | Blood |
 |---|---|---|
 | Event loop, network, disk, faults | Yes | Yes |
 | Monitors | Yes | Yes |
 | `echo` protocol | Yes | Yes |
-| `raft` protocol | Yes | Started with elections, does not run yet |
-| `vein` protocol | Yes | Not yet |
-| Planted bugs that the monitors must find | Yes | Not yet |
-| `run` and `replay` commands | | Yes |
-| Shrinking a failure to its smallest cause | | Not yet |
-| Visualizer for any seed | | Not yet |
+| `raft` protocol (leases and local reads) | Yes | Yes |
+| `vein` protocol (`ReferenceVein`) | Yes | Yes |
+| Planted bugs that the monitors must find | Yes | Yes |
+| `run`, `replay` and `shrink` commands | | Yes |
+| Interactive `/play/` visualizer (wasm32) | | Yes |
+| Benchmarks and live `/benchmarks/` charts | | Yes |
 
-The [website](https://abdelstark.github.io/bloodline/) replays a recorded run of the model in which Raft, with a bug planted in it, loses committed entries. The [implementation tracker](docs/roadmap/IMPLEMENTATION.md) and the [issues](https://github.com/AbdelStark/bloodline/issues) show what is next. No speed is claimed until there are benchmarks.
+The [website](https://abdelstark.github.io/bloodline/) hosts the interactive `/play/` visualizer, live `/benchmarks/` figures from `bench/baseline.json`, and the [user guides](docs/guide/getting-started.md). `sanguine` integration behind the Vein interface (`#65`) is carried over until `sanguine` tags its first Blood 0.0.28 `VeinState` release. The [implementation tracker](docs/roadmap/IMPLEMENTATION.md) lists all milestones and issues.
 
 ## How it works
 
@@ -109,16 +109,16 @@ flowchart LR
 
 - **The protocol cannot cheat.** Core packages declare `caps: []`, so the compiler refuses the real clock, the real network and the real disk. A protocol asks for time and storage as services, and the simulator provides them.
 - **A crash loses what was not synced.** The disk keeps written and durable bytes apart, because that is where many protocols go wrong.
-- **There are two simulators.** The Lean model and the Blood engine produce the same binary log for the same seed. The shared set of 30 `echo` runs matches byte for byte.
+- **There are two simulators.** The Lean model and the Blood engines (native and wasm32) produce the same binary log for the same seed. All 256 runs in `conformance/golden.tsv` across `echo`, `raft` and `vein`, plus 1,500 randomized differential runs in CI, match byte for byte.
 - **A silent test is suspicious.** The model has planted bugs, and the monitors have to find them.
 
 ### What is proved
 
-About the **Lean model**, not the Blood code:
+About the **Lean model**, not the Blood code (23 audited theorems in `spec/Bloodline/Audit.lean`, standard axioms only):
 
-- A crash keeps every synced byte. Any other byte is what was durable before, or part of a write that was pending.
-- Vein, a counter service, never issues a number twice, provided that its anchor holds.
-- Raft without planted bugs has at most one leader per term, and matching logs, for up to 8 nodes.
+- A crash keeps every synced byte. Any other byte is what was durable before, or part of a write that was pending (`DISK-1..3`).
+- Vein, a counter service, never issues a number twice, provided that its anchor holds (`VEIN-1..2`).
+- Raft without planted bugs has at most one leader per term, matching logs, and leader completeness for committed entries, for up to 8 nodes (`RAFT-1..3`). With `VoteAmnesia`, a two-leader counterexample is proved.
 
 ## Repository layout
 
@@ -130,10 +130,10 @@ About the **Lean model**, not the Blood code:
 | `conformance/` | Comparison of the engines, golden table and programs that must not compile |
 | `cli/` | The `bloodline` command |
 | `wasm/` | WebAssembly entry points |
-| `live/` | Smoke tests over the real host. Empty for now |
-| `bench/` | Benchmarks. Empty for now |
-| `docs/` | Specification, RFCs and roadmap |
-| `site/` | Website |
+| `live/` | Loopback transport and disk adapters with live Raft smoke test |
+| `bench/` | Benchmarks, baseline (`bench/baseline.json`) and regression comparator |
+| `docs/` | Specification, RFCs, user guides (`docs/guide/`) and roadmap |
+| `site/` | Static site, interactive `/play/` visualizer and `/benchmarks/` charts |
 
 ## Development
 
@@ -149,7 +149,7 @@ node conformance/gates.mjs
 
 ## Citation
 
-To cite bloodline, use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff). There is no release yet, so name the commit that you used.
+To cite bloodline, use the "Cite this repository" button on GitHub, or [CITATION.cff](CITATION.cff) for v0.1.0.
 
 ## Licence
 

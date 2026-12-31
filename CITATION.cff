@@ -1,7 +1,9 @@
 cff-version: 1.2.0
-message: "If you use this work, please cite it as below, with the commit that you used."
+message: "If you use this work, please cite it as below."
 title: "bloodline: Deterministic simulation testing in Blood, with a Lean 4 model"
-abstract: "A deterministic simulator for distributed protocols, written in Blood. One seed decides the clock, the network, the disk and the faults of a run. A Lean 4 model produces the same event logs and carries proofs about them. Pre-alpha."
+version: 0.1.0
+date-released: "2026-12-31"
+abstract: "A deterministic simulator for distributed protocols, written in Blood. One seed decides the clock, the network, the disk and the faults of a run. A Lean 4 model produces the same event logs and carries proofs about them."
 type: software
 authors:
   - alias: AbdelStark

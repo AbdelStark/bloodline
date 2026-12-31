@@ -1,5 +1,0 @@
-Package {
-    name: "refused"
-    caps: []
-    deps: [Dep { name: "bloodline", caps: [] }]
-}

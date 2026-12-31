@@ -11,7 +11,7 @@
 
 ## Motivation
 
-FR4 requires crash transitions to route every live token through an explicit rollback or discard path, checked by negative compile tests. The check was prototyped on Blood 0.0.28 ([evidence](../spec/evidence/README.md)):
+FR4 requires crash transitions to route every live token through an explicit rollback or discard path, checked by negative compile tests ([compile-fail harness](../../conformance/compile_fail.mjs)):
 
 - A live token at a call ending in `?` is refused with `linear_not_consumed`, because the failure edge would drop it.
 - `errdefer WalBatch.discard(move b)` followed later by `WalBatch.commit(move b)` is refused with `use_after_move`. A deferred cleanup cannot guard a token that is later moved on the success path.
