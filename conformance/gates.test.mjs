@@ -310,6 +310,46 @@ test('real ci.yml bench job timeout covers RFC-0015 native and wasm sample count
   );
 });
 
+test('real release.yml publish job checks out before gh release create --generate-notes', () => {
+  const releasePath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '.github/workflows/release.yml');
+  const release = fs.readFileSync(releasePath, 'utf8');
+  const publishIdx = release.indexOf('\n  publish:\n');
+  assert.ok(publishIdx > 0, 'release.yml must define a publish job');
+  const publishBlock = release.slice(publishIdx);
+  const checkoutPos = publishBlock.search(/uses:\s*actions\/checkout@[0-9a-f]{40}/);
+  const notesPos = publishBlock.indexOf('--generate-notes');
+  assert.ok(notesPos > 0, 'publish job must pass --generate-notes');
+  assert.ok(checkoutPos >= 0 && checkoutPos < notesPos, 'publish job must check out before --generate-notes');
+  assert.match(publishBlock, /fetch-depth:\s*0/);
+});
+
+test('release publish checkout gate catches a publish job with no checkout', () => {
+  const result = withTempRepo(
+    {
+      '.github/workflows/release.yml': [
+        'name: Release',
+        'on:',
+        '  push:',
+        '    tags:',
+        "      - 'v*'",
+        'permissions:',
+        '  contents: read',
+        'jobs:',
+        '  publish:',
+        '    runs-on: ubuntu-24.04',
+        '    steps:',
+        '      - name: Publish GitHub Release',
+        '        run: gh release create "$TAG" --generate-notes',
+      ].join('\n'),
+    },
+    (dir) => runGates(dir),
+  );
+  const wfViolations = result.violations.filter((v) =>
+    v.reason.includes('publish job must check out the repository before'),
+  );
+  assert.equal(wfViolations.length, 1);
+});
+
 test('bench timeout check rejects the 30 minute cap that cancelled main CI', () => {
   const stale = [
     'jobs:',

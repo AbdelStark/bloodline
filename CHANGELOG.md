@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The release publish job checks out the tagged commit before `gh release create --generate-notes`. Without that checkout the job failed because `gh` had no git repository.
+
 ## [0.1.0] - 2026-12-31
 
 ### Changed

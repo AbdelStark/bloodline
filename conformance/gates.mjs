@@ -413,7 +413,47 @@ function checkWorkflows(absRoot, violations) {
     }
   }
 
-  return files.length;
+  return files.length + checkReleasePublishCheckout(absRoot, violations);
+}
+
+function checkReleasePublishCheckout(absRoot, violations) {
+  const relFile = '.github/workflows/release.yml';
+  const filePath = path.join(absRoot, relFile);
+  if (!fs.existsSync(filePath)) {
+    return 0;
+  }
+
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const publishIdx = raw.indexOf('\n  publish:\n');
+  if (publishIdx < 0) {
+    violations.push({
+      gate: 'G-WORKFLOW',
+      file: relFile,
+      line: 1,
+      reason: 'release.yml must define a publish job',
+    });
+    return 1;
+  }
+
+  const publishBlock = raw.slice(publishIdx);
+  const notesPos = publishBlock.indexOf('--generate-notes');
+  if (notesPos < 0) {
+    return 1;
+  }
+
+  const checkoutMatch = publishBlock.match(/uses:\s*actions\/checkout@[0-9a-f]{40}/);
+  const checkoutPos = checkoutMatch ? checkoutMatch.index : -1;
+  if (checkoutPos < 0 || checkoutPos > notesPos) {
+    const line = raw.slice(0, publishIdx + notesPos).split(/\r?\n/).length;
+    violations.push({
+      gate: 'G-WORKFLOW',
+      file: relFile,
+      line,
+      reason: 'publish job must check out the repository before `gh release create --generate-notes`',
+    });
+  }
+
+  return 1;
 }
 
 /**
